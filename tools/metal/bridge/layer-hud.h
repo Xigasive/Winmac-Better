@@ -94,9 +94,10 @@ struct fps_hud_uniform {
     float inv_target[4];
     float color[4];
     uint32_t count0, fps_chars, count1, count2;
-    uint32_t count3, bar_on;
-    float bar_frac, bar_w;
+    uint32_t count3, bar_on, alert_level, graph_on;
+    float bar_frac, bar_w, graph_w, pad0;
     uint8_t chars[128];
+    uint8_t graph[64];
 };
 static id<MTLRenderPipelineState> fg_guard_pipeline, fg_edge_pipeline, fg_guard_split_pipeline, fg_edge_split_pipeline, fg_moved_pipeline, fg_moved_split_pipeline;
 // `out_colour()`: what an SDR colour is on the layer; the colour itself unless hdr.h's OUT_COLOUR_SOURCE comes
@@ -310,11 +311,12 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 inv_target;\n"
     "    float4 color;\n"
     "    uint count0, fps_chars, count1, count2;\n"
-    "    uint count3, bar_on;\n"
-    "    float bar_frac, bar_w;\n"
+    "    uint count3, bar_on, alert_level, graph_on;\n"
+    "    float bar_frac, bar_w, graph_w, pad0;\n"
     "    uchar chars[128];\n"
+    "    uchar graph[64];\n"
     "};\n"
-    "constant uchar kHudGlyphs[45][7] = {\n"
+    "constant uchar kHudGlyphs[56][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -360,15 +362,27 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00},\n" // 42: :
     "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},\n" // 43: E
     "    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 44: H
+    "    {0x04,0x04,0x04,0x04,0x04,0x00,0x04},\n" // 45: !
+    "    {0x11,0x11,0x11,0x15,0x15,0x1B,0x11},\n" // 46: W
+    "    {0x10,0x10,0x10,0x10,0x10,0x10,0x1F},\n" // 47: L
+    "    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E},\n" // 48: O
+    "    {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E},\n" // 49: I
+    "    {0x11,0x19,0x15,0x13,0x11,0x11,0x11},\n" // 50: N
+    "    {0x11,0x11,0x11,0x11,0x11,0x0A,0x04},\n" // 51: V
+    "    {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E},\n" // 52: D
+    "    {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E},\n" // 53: B
+    "    {0x11,0x12,0x14,0x18,0x14,0x12,0x11},\n" // 54: K
+    "    {0x01,0x01,0x02,0x04,0x08,0x10,0x10},\n" // 55: /
     "};\n"
-    // The glyph cell at `gp` (glyph pixels from the text's corner): its row (10 glyph pixels apart), its index in the
-    // row and its raw code, with `ry` the cell's line (-1 to 8: a chip reaches a pixel above and below the glyph).
+    // Glyph rows: 0 (y 0..7), 1 (y 10..17), [frame-time graph y 20..33], 2 (y 37..44), 3 (y 47..54).
     "static inline bool hud_cell(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out, thread int &ry_out, thread uchar &raw_out) {\n"
-    "    if (gp.x < 0 || gp.y < -1) return false;\n"
-    "    uint yy = uint(gp.y + 1);\n"
-    "    uint row = yy / 10u;\n"
-    "    int ry = int(yy % 10u) - 1;\n"
-    "    if (row > 3u) return false;\n"
+    "    if (gp.x < 0) return false;\n"
+    "    uint row = 0u; int ry = 0;\n"
+    "    if (gp.y >= -1 && gp.y <= 8) { row = 0u; ry = gp.y; }\n"
+    "    else if (gp.y >= 9 && gp.y <= 18) { row = 1u; ry = gp.y - 10; }\n"
+    "    else if (gp.y >= 36 && gp.y <= 45) { row = 2u; ry = gp.y - 37; }\n"
+    "    else if (gp.y >= 46 && gp.y <= 55) { row = 3u; ry = gp.y - 47; }\n"
+    "    else return false;\n"
     "    uint cnt = row == 0u ? h.count0 : row == 1u ? h.count1 : row == 2u ? h.count2 : h.count3;\n"
     "    uint ci = uint(gp.x) / 6u;\n"
     "    if (ci >= cnt) return false;\n"
@@ -379,7 +393,7 @@ static NSString *const PRESENT_SOURCE = @
     "static inline bool hud_lit(int2 gp, int ry, uchar raw) {\n"
     "    uint gx = uint(gp.x) % 6u;\n"
     "    uchar g = raw & 0x3Fu;\n"
-    "    if (ry < 0 || ry >= 7 || gx >= 5u || g >= 45u) return false;\n"
+    "    if (ry < 0 || ry >= 7 || gx >= 5u || g >= 56u) return false;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
     "}\n"
     "vertex V fps_hud_vertex(uint id [[vertex_id]], constant FpsHud &h [[buffer(0)]]) {\n"
@@ -391,40 +405,71 @@ static NSString *const PRESENT_SOURCE = @
     "}\n"
     "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
     "    float sc = h.inv_target.z;\n"
-    "    float radius = 3.5 * sc;\n"
+    "    float radius = 5.5 * sc;\n"
     "    float2 half_sz = h.rect.zw * 0.5;\n"
     "    float2 q = abs(v.uv - half_sz) - (half_sz - radius);\n"
     "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
     "    if (d > 0.5) discard_fragment();\n"
     "    float edge_a = clamp(0.5 - d, 0.0, 1.0);\n"
     "    float border = smoothstep(-1.5, -0.5, d);\n"
-    "    float4 bg = mix(float4(0.05, 0.07, 0.10, 0.76), float4(1.0, 1.0, 1.0, 0.24), border);\n"
+    "    float sheen = clamp(1.0 - v.uv.y / max(h.rect.w, 1.0), 0.0, 1.0);\n"
+    "    float3 accent = h.alert_level == 2u ? float3(1.00, 0.32, 0.34)\n"
+    "                  : h.alert_level == 1u ? float3(1.00, 0.76, 0.22) : h.color.rgb;\n"
+    "    float3 panel = mix(float3(0.04, 0.06, 0.09), float3(0.08, 0.11, 0.16), sheen * 0.55);\n"
+    "    float3 rim = mix(float3(1.0), accent, h.alert_level > 0u ? 0.65 : 0.25);\n"
+    "    float4 bg = mix(float4(panel, 0.84), float4(rim, h.alert_level > 0u ? 0.50 : 0.26), border);\n"
+    // Left status accent stripe inside the rounded pill.
+    "    if (v.uv.x < 3.0 * sc && d < -0.6) {\n"
+    "        bg = float4(accent, 0.94);\n"
+    "    }\n"
     "    bg.a *= edge_a;\n"
-    "    int2 gp = int2(floor((v.uv - float2(5.0 * sc, 3.0 * sc)) / sc));\n"
+    "    int2 gp = int2(floor((v.uv - float2(7.0 * sc, 4.0 * sc)) / sc));\n"
+    // Live 64-frame sparkline graph (y 20..33, 0..100 ms scale with 33ms & 67ms reference guides).
+    "    if (h.graph_on != 0u && gp.y >= 20 && gp.y < 34 && gp.x >= 0 && float(gp.x) < h.graph_w) {\n"
+    "        uint idx = min(uint(float(gp.x) * 64.0 / max(h.graph_w, 1.0)), 63u);\n"
+    "        float ms = float(h.graph[idx]) * 0.5;\n"
+    "        float bar_h = ms > 0.0 ? clamp((ms / 100.0) * 13.0, 1.0, 13.0) : 0.0;\n"
+    "        float from_bot = 33.5 - float(gp.y);\n"
+    "        float3 gcol = ms <= 36.0 ? float3(0.26, 0.92, 0.58)\n"
+    "                    : ms <= 62.0 ? float3(1.00, 0.78, 0.24) : float3(1.00, 0.34, 0.34);\n"
+    "        float3 trough = float3(0.02, 0.03, 0.05);\n"
+    "        if (gp.y == 29 && ((gp.x & 3) < 2)) trough = float3(0.14, 0.28, 0.20);\n"
+    "        else if (gp.y == 24 && ((gp.x & 3) < 2)) trough = float3(0.30, 0.22, 0.10);\n"
+    "        if (bar_h > 0.0 && from_bot <= bar_h) {\n"
+    "            bool crest = (bar_h - from_bot) < 1.25;\n"
+    "            float3 c = crest ? gcol : mix(trough, gcol, 0.42);\n"
+    "            return float4(out_colour(c), (crest ? 0.96 : 0.88) * edge_a);\n"
+    "        }\n"
+    "        return float4(out_colour(trough), 0.78 * edge_a);\n"
+    "    }\n"
     "    uint row = 0, ci = 0; int ry = 0; uchar raw = 0;\n"
     "    if (hud_cell(gp, h, row, ci, ry, raw)) {\n"
-    // Frame generation's chip: dark glyphs on a bright cyan cell, a pixel taller than the glyphs each way.
+    // Chip highlight: cyan on row 0 (Frame Gen), amber/red on row 2 (Anomaly alert).
     "        if ((raw & 0x40u) != 0u && ry <= 7) {\n"
-    "            return hud_lit(gp, ry, raw) ? float4(out_colour(float3(0.02, 0.05, 0.08)), edge_a)\n"
-    "                                        : float4(out_colour(float3(0.25, 0.86, 1.00)), 0.97 * edge_a);\n"
+    "            float3 chip_bg = (row == 2u) ? (h.alert_level == 2u ? float3(0.95, 0.28, 0.32) : float3(0.96, 0.72, 0.20))\n"
+    "                                         : float3(0.25, 0.86, 1.00);\n"
+    "            float3 chip_fg = (row == 2u && h.alert_level == 2u) ? float3(1.00, 0.98, 0.98) : float3(0.02, 0.05, 0.08);\n"
+    "            return hud_lit(gp, ry, raw) ? float4(out_colour(chip_fg), edge_a)\n"
+    "                                        : float4(out_colour(chip_bg), 0.96 * edge_a);\n"
     "        }\n"
     "        if (hud_lit(gp, ry, raw)) {\n"
     "            bool dim = (raw & 0x80u) != 0u;\n"
     "            float3 fg = (row == 0u && ci < h.fps_chars) ? h.color.rgb\n"
-    "                      : (row >= 2u) ? float3(1.00, 0.80, 0.30) : float3(0.93, 0.95, 0.98);\n"
-    "            if (dim) fg = (row >= 2u) ? float3(0.72, 0.62, 0.42) : float3(0.52, 0.57, 0.65);\n"
+    "                      : (row >= 2u && h.bar_on != 0u) ? float3(1.00, 0.80, 0.30)\n"
+    "                      : (row == 2u && h.alert_level > 0u) ? accent : float3(0.94, 0.96, 0.99);\n"
+    "            if (dim) fg = (row >= 2u && h.bar_on != 0u) ? float3(0.72, 0.62, 0.42) : float3(0.55, 0.60, 0.68);\n"
     "            return float4(out_colour(fg), 0.98 * edge_a);\n"
     "        }\n"
     "    }\n"
-    // The pipeline queue's progress: a thin bar under the last row.
-    "    if (h.bar_on != 0u && gp.y >= 39 && gp.y < 41 && gp.x >= 0 && float(gp.x) < h.bar_w) {\n"
+    // The pipeline queue's progress: a thin bar under row 3.
+    "    if (h.bar_on != 0u && gp.y >= 56 && gp.y < 59 && gp.x >= 0 && float(gp.x) < h.bar_w) {\n"
     "        bool full = float(gp.x) < h.bar_w * h.bar_frac;\n"
     "        return full ? float4(out_colour(float3(1.00, 0.80, 0.30)), 0.95 * edge_a) : float4(out_colour(float3(1.0)), 0.14 * edge_a);\n"
     "    }\n"
     "    int2 sp = gp - int2(1, 1);\n"
     "    uint srow = 0, sci = 0; int sry = 0; uchar sraw = 0;\n"
     "    if (hud_cell(sp, h, srow, sci, sry, sraw) && (sraw & 0x40u) == 0u && hud_lit(sp, sry, sraw)) {\n"
-    "        return float4(0.0, 0.0, 0.0, 0.85 * edge_a);\n"
+    "        return float4(0.0, 0.0, 0.0, 0.80 * edge_a);\n"
     "    }\n"
     "    return float4(out_colour(bg.rgb), bg.a);\n"
     "}\n"
@@ -487,6 +532,17 @@ static uint8_t hud_char_code(char ch)
     case ':': return 42;
     case 'E': return 43;
     case 'H': return 44;
+    case '!': return 45;
+    case 'W': return 46;
+    case 'L': return 47;
+    case 'O': return 48;
+    case 'I': return 49;
+    case 'N': return 50;
+    case 'V': return 51;
+    case 'D': return 52;
+    case 'B': return 53;
+    case 'K': return 54;
+    case '/': return 55;
     default:  return 11;
     }
 }
@@ -546,6 +602,12 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
 {
     static u64 ts[64];
     static int head = 0, count = 0;
+    static uint8_t ft_ring[64];
+    static int ft_head = 0;
+    static u64 last_frame_ts = 0;
+    static u64 last_hitch_ts = 0;
+    static double last_hitch_ms = 0.0;
+    static double total_ram_gb = 0.0;
     static double disp_fps = -1.0, disp_ms = -1.0, disp_shown = -1.0;
     static u64 last_update = 0;
     static double disp_cpu = -1.0, disp_ram_gb = -1.0;
@@ -554,7 +616,29 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     static int have_cpu = 0;
     static u64 prev_active = 0, prev_total = 0;
 
+    if (total_ram_gb <= 0.0) {
+        uint64_t mem = 0;
+        size_t mlen = sizeof(mem);
+        if (sysctlbyname("hw.memsize", &mem, &mlen, NULL, 0) == 0 && mem > 0)
+            total_ram_gb = (double)mem / 1073741824.0;
+        else
+            total_ram_gb = 16.0;
+    }
+
     u64 now = now_ns();
+    if (last_frame_ts > 0 && now > last_frame_ts) {
+        double dt_ms = (double)(now - last_frame_ts) * 1e-6;
+        int q = (int)(dt_ms * 2.0 + 0.5);
+        if (q < 1) q = 1;
+        if (q > 255) q = 255;
+        ft_ring[ft_head] = (uint8_t)q;
+        ft_head = (ft_head + 1) & 63;
+        if (dt_ms >= 100.0 && dt_ms < 4000.0) {
+            last_hitch_ts = now;
+            last_hitch_ms = dt_ms;
+        }
+    }
+    last_frame_ts = now;
     ts[head] = now;
     head = (head + 1) & 63;
     if (count < 64) count++;
@@ -675,6 +759,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     }
     row2[0] = row3[0] = 0;
     float bar_frac = 0.0f;
+    uint32_t alert_level = 0;
     if (compiling && sess_start != 0) {
         u64 done_s = pipes_done > sess_done0 ? pipes_done - sess_done0 : 0;
         snprintf(row2, sizeof(row2), "Pipelines %llu\x01 left | \x01%llu\x01 done",
@@ -697,6 +782,32 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
                  (unsigned long long)(spent / 60), (unsigned long long)(spent % 60), eta);
         u64 all = done_s + pipes_left;
         bar_frac = all ? (float)((double)done_s / (double)all) : 1.0f;
+    } else {
+        // Real-time anomaly detection (zero extra syscalls: uses cached 2 Hz metrics & atomic GPU error counter).
+        u64 gpu_errs = error_word ? atomic_load_explicit(error_word, memory_order_relaxed) : 0;
+        int recent_hitch = last_hitch_ts > 0 && now > last_hitch_ts && (now - last_hitch_ts) < 2500000000ull;
+        if (gpu_errs > 0) {
+            alert_level = 2;
+            snprintf(row2, sizeof(row2), "\x02 ! GPU ERR \x02 %llu", (unsigned long long)gpu_errs);
+        } else if (disp_ram_gb >= total_ram_gb * 0.93) {
+            alert_level = 2;
+            snprintf(row2, sizeof(row2), "\x02 ! RAM SWAP \x02 %.1fG/%.0fG", disp_ram_gb, total_ram_gb);
+        } else if (disp_thermal >= 3) {
+            alert_level = 2;
+            snprintf(row2, sizeof(row2), "\x02 ! HOT THROTTLE \x02 HEAT %d", disp_thermal);
+        } else if (recent_hitch) {
+            alert_level = last_hitch_ms >= 150.0 ? 2 : 1;
+            snprintf(row2, sizeof(row2), "\x02 ! HITCH \x02 %.0f ms", last_hitch_ms > 999.0 ? 999.0 : last_hitch_ms);
+        } else if (disp_thermal == 2) {
+            alert_level = 1;
+            snprintf(row2, sizeof(row2), "\x02 ! HOT \x02 HEAT %d", disp_thermal);
+        } else if (disp_ram_gb >= total_ram_gb * 0.84) {
+            alert_level = 1;
+            snprintf(row2, sizeof(row2), "\x02 ! HIGH RAM \x02 %.1fG/%.0fG", disp_ram_gb, total_ram_gb);
+        } else if (disp_fps >= 0.0 && disp_fps < 15.0) {
+            alert_level = 1;
+            snprintf(row2, sizeof(row2), "\x02 ! LOW FPS \x02 %.1f FPS", disp_fps);
+        }
     }
 
     memset(hud, 0, sizeof(*hud));
@@ -719,7 +830,12 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     hud->count2 = lens[2];
     hud->count3 = lens[3];
 
-    uint32_t max_len = 1;
+    // Copy last 64 frame times oldest -> newest for smooth right-aligned sparkline.
+    for (int i = 0; i < 64; i++) {
+        hud->graph[i] = ft_ring[(ft_head + i) & 63];
+    }
+
+    uint32_t max_len = 24;
     for (int r = 0; r < 4; r++) if (lens[r] > max_len) max_len = lens[r];
     // WINMAC_METAL_HUD_SCALE=1 to 6 in half-points per glyph pixel. Default to one point.
     static float sc_env = -1.0f;
@@ -730,12 +846,17 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     }
     float sc = sc_env > 0.0f ? sc_env : 2.0f;
     float text_w = (float)(max_len * 6u - 1u);
-    hud->bar_on = lens[2] > 0 ? 1u : 0u;
+    hud->bar_on = (compiling && lens[2] > 0) ? 1u : 0u;
+    hud->alert_level = alert_level;
+    hud->graph_on = 1u;
     hud->bar_frac = bar_frac;
     hud->bar_w = text_w;
-    // Padding 5 x 3 glyph pixels; rows 10 apart; the bar ends at 41.
-    float box_w = (text_w + 10.0f) * sc;
-    float box_h = ((lens[2] > 0 ? 41.0f : 17.0f) + 6.0f) * sc;
+    hud->graph_w = text_w;
+    // Left padding 7 (includes 3px accent stripe), right padding 5, top/bottom padding 4.
+    // Content height: graph ends at 34, alert row 2 ends at 45, compiling bar ends at 59.
+    float content_h = hud->bar_on ? 59.0f : (lens[2] > 0 ? 46.0f : 35.0f);
+    float box_w = (text_w + 12.0f) * sc;
+    float box_h = (content_h + 8.0f) * sc;
     float margin = 6.0f * sc;
     hud->rect[0] = margin;
     hud->rect[1] = margin;
