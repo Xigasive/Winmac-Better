@@ -17,7 +17,7 @@ struct SettingsPage: View {
         let active = Set(s.settings.active.map(\.id))
         let base = search.isEmpty ? tab.options : SettingsTab.allCases.flatMap(\.options)
         return base.filter { option in
-            let available = active.contains(option.id) || !(compute + hybrid).contains { $0.id == option.id }
+            let available = active.contains(option.id) || option.id == selection || !(compute + hybrid).contains { $0.id == option.id }
             guard available else { return false }
             if onlyChanged && s.settings.values[option.id] == nil { return false }
             if !search.isEmpty {
@@ -50,6 +50,23 @@ struct SettingsPage: View {
     }
 
     var body: some View {
+        SidePanel(title: "Explanation", shown: $inspector, width: 290) { page } side: {
+            Explanation(s: s, option: shown.first { $0.id == selection } ?? shown.first)
+        }
+        .toolbar {
+            ToolbarItem {
+                Button { inspector.toggle() } label: { Label("Explanation", systemImage: "sidebar.right") }
+                    .help(inspector ? "Hide the explanation" : "Show the explanation")
+            }
+        }
+        .onAppear {
+            if let selection, let holding = SettingsTab.holding(selection) { tab = holding }
+            else { selection = shown.first?.id }
+        }
+        .onChange(of: tab) { if !shown.contains(where: { $0.id == selection }) { selection = shown.first?.id } }
+    }
+
+    private var page: some View {
         PageBody {
             F10Note(s: s, wins: s.f10Wins().filter { !ConfigMapping.personal.contains($0.id) })
             quickTuneBar
@@ -88,21 +105,6 @@ struct SettingsPage: View {
             }
             if search.isEmpty { extras }
         }
-        .inspector(isPresented: $inspector) {
-            Explanation(s: s, option: shown.first { $0.id == selection } ?? shown.first)
-                .inspectorColumnWidth(min: 250, ideal: 290, max: 380)
-        }
-        .toolbar {
-            ToolbarItem {
-                Button { inspector.toggle() } label: { Label("Explanation", systemImage: "sidebar.right") }
-                    .help(inspector ? "Hide the explanation" : "Show the explanation")
-            }
-        }
-        .onAppear {
-            if let selection, let holding = SettingsTab.holding(selection) { tab = holding }
-            else { selection = shown.first?.id }
-        }
-        .onChange(of: tab) { if !shown.contains(where: { $0.id == selection }) { selection = shown.first?.id } }
     }
 
     private var quickTuneBar: some View {
@@ -141,6 +143,12 @@ struct SettingsPage: View {
                             "WINMAC_METAL_TEX_HEAP_CACHE": "1",
                             "WINMAC_METAL_TEX_MIP_DROP": "1",
                             "WINMAC_METAL_BUF_HEAP_MB": "32",
+                            "WINMAC_METAL_RELEASE_BATCH": "1",
+                            "WINMAC_IDLE_TEXTURE_MEMORY": "60",
+                            "WINMAC_UPLOAD_ASSIST": "1",
+                            "WINMAC_UPLOAD_ASSIST_UNTRIED": "1",
+                            "WINMAC_DSTORAGE_STORE": "bcpack",
+                            "WINMAC_KEPT_MIPS_HEADROOM": "384",
                             "WINMAC_NATIVE_ATOMICS": "1",
                             "WINMAC_STREAM_BUDGET": nil,
                             "WINMAC_MAPDATA_BUDGET": "80",
@@ -166,11 +174,11 @@ struct SettingsPage: View {
                         if Settings.arm64Supported && s.arm64Installed && s.arm64CrossArch {
                             switches[wineRuntime.id] = "arm64-crossarch"
                         }
-                        applyTune("16 GB Low-RAM + Low-Lag (ARM64EC)", switches, enableLog: true)
+                        applyTune("16 GB Low-RAM + Low-Lag (v0.1.20 ARM64EC)", switches, enableLog: true)
                     } label: {
                         Label("16 GB Low-RAM", systemImage: "memorychip.fill")
                     }.buttonStyle(QuickChip()).disabled(s.running)
-                        .help("Native ARM64EC low-RAM + low-lag: FG off, Low-Latency pacing, instant steering, 50% 720p, full streaming + 224 MB mip cache, map load boost, fast fill light, DoF/haze off, 32 MB buffer heaps and session logging")
+                        .help("v0.1.20 Native ARM64EC low-RAM + low-lag: batch release, upload assist, bcpack disk cache, idle texture trim, headroom mip cache, FG off, Low-Latency pacing, instant steering, 50% 720p and session logging")
 
                     Button { applyTune("Air / 16 GB Smooth", [
                         "WINMAC_OUTPUT": "1280x720", "RAYS": "0", "WINMAC_UPSCALER_MODE": "quality",
@@ -248,7 +256,9 @@ struct SettingsPage: View {
 
     private static let lowRamExtraKeys = [
         "WINMAC_PREBUILT", "WINMAC_METAL_GOVERNOR_GB", "WINMAC_METAL_ASYNC_REAP", "WINMAC_METAL_EVICT_IDLE_WRAPS",
-        "WINMAC_METAL_ALIAS_LAZY", "WINMAC_METAL_TEX_HEAP_CACHE", "WINMAC_METAL_BUF_HEAP_MB", "WINMAC_NATIVE_ATOMICS",
+        "WINMAC_METAL_ALIAS_LAZY", "WINMAC_METAL_TEX_HEAP_CACHE", "WINMAC_METAL_BUF_HEAP_MB", "WINMAC_METAL_RELEASE_BATCH",
+        "WINMAC_IDLE_TEXTURE_MEMORY", "WINMAC_UPLOAD_ASSIST", "WINMAC_UPLOAD_ASSIST_UNTRIED", "WINMAC_DSTORAGE_STORE",
+        "WINMAC_KEPT_MIPS_HEADROOM", "WINMAC_NATIVE_ATOMICS",
         "WINMAC_STREAM_BUDGET", "WINMAC_MAPDATA_BUDGET", "WINMAC_AMBIENT",
         "WINMAC_METALFX_FG", "WINMAC_LOW_LATENCY", "WINMAC_STEER_RAMP", "WINMAC_DEPTH_OF_FIELD", "WINMAC_HEAT_HAZE",
         "WINMAC_DSTORAGE_MEMCACHE_MB", "WINMAC_KEPT_MIPS_MB", "WINMAC_ELASTIC_CUT_MB",
@@ -322,6 +332,7 @@ struct OptionRow: View {
     private var hint: String {
         switch option.id {
         case "RAYS": s.settings.lightingHint
+        case "WINMAC_CONSOLE": s.settings.consoleHint
         case upscaler.id: s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
         case wineRuntime.id: s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, outdated: s.arm64Outdated)
         default: option.hint
@@ -329,7 +340,7 @@ struct OptionRow: View {
     }
 
     var body: some View {
-        let active = s.settings.active.contains { $0.id == option.id }
+        let reason = s.settings.inactiveReason(option.id)
         let modified = s.settings.values[option.id] != nil
         HStack(spacing: 10) {
             if select != nil {
@@ -337,33 +348,39 @@ struct OptionRow: View {
                     .fill(modified ? mint : Color.clear)
                     .frame(width: 3, height: 24)
             }
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 7) {
-                    Text(option.name).fontWeight(.medium)
-                    if let sectionBadge { Tag(sectionBadge) }
-                }
-                // With an explanation beside the list one line is enough. Controls has none, so it shows the whole hint.
-                if select == nil {
-                    let text = hint.isEmpty ? Catalogue.app[option.id]?.summary ?? "" : hint
-                    if !text.isEmpty { Text(text).font(.callout).foregroundStyle(.secondary).wraps() }
-                } else if let info = Catalogue.app[option.id] {
-                    Text(info.gist).font(.callout).foregroundStyle(.secondary).lineLimit(3)
-                }
-            }
-            Spacer(minLength: 12)
+            // Only the words choose the row. A gesture around the menu and the button could take their clicks.
+            if let select {
+                Button(action: select) { words(reason).contentShape(Rectangle()) }.buttonStyle(.plain)
+                    .accessibilityHint("Explains this option")
+            } else { words(reason) }
             if modified {
                 Button { set(nil) } label: { Image(systemName: "arrow.uturn.backward") }
                     .buttonStyle(.borderless).help("Back to the default")
                     .accessibilityLabel("Set \(option.name) back to its default")
             }
-            OptionPicker(s: s, option: option) { select?() }.frame(width: 230, alignment: .trailing).disabled(!active)
+            OptionPicker(s: s, option: option) { select?() }.frame(width: 230, alignment: .trailing).disabled(reason != nil)
         }
-        .padding(.horizontal, 16).padding(.vertical, 10).frame(minHeight: 52)
+        .padding(.horizontal, 16).frame(minHeight: 52)
         .background(selected ? mint.opacity(0.13) : .clear)
-        .contentShape(Rectangle())
-        .onTapGesture { select?() }
-        .accessibilityAction(named: "Explain") { select?() }
         .help(option.id)
+    }
+
+    private func words(_ reason: String?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 7) {
+                Text(option.name).fontWeight(.medium)
+                if let sectionBadge { Tag(sectionBadge) }
+            }
+            if let reason {
+                Text(reason).font(.callout).foregroundStyle(warning).wraps()
+            } else if select == nil {
+                // Controls has no explanation beside the list, so it shows the whole hint.
+                let text = hint.isEmpty ? Catalogue.app[option.id]?.summary ?? "" : hint
+                if !text.isEmpty { Text(text).font(.callout).foregroundStyle(.secondary).wraps() }
+            } else if let info = Catalogue.app[option.id] {
+                Text(info.gist).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+            }
+        }.padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func set(_ value: String?) {
@@ -386,7 +403,7 @@ struct OptionPicker: View {
             get: { s.settings.values[option.id] }, set: { s.settings.choose(option.id, $0); changed() })) {
             Text(isUpscaler ? s.settings.upscalerDefault(fsrInstalled: fsr)
                  : PadOptions.byKey[option.id] != nil ? s.settings.padDefault(option) : defaultLabel).tag(nil as String?)
-            ForEach(isUpscaler ? s.settings.upscalerChoices : option.choices, id: \.0) { value, label in
+            ForEach(isUpscaler ? s.settings.upscalerChoices : option.id == "WINMAC_CONSOLE" ? s.settings.consoleChoices : option.choices, id: \.0) { value, label in
                 Text(option.id == wineRuntime.id
                      ? s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
                      : s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid))
@@ -450,6 +467,7 @@ private struct Explanation: View {
     private var live: String? {
         switch option?.id {
         case "RAYS": s.settings.lightingHint
+        case "WINMAC_CONSOLE": s.settings.consoleHint
         case upscaler.id: s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
         case wineRuntime.id: s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, outdated: s.arm64Outdated)
         default: option.flatMap { $0.hint.isEmpty ? nil : $0.hint }
