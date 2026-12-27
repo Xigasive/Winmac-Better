@@ -53,6 +53,7 @@ let display = [
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
+    Option("LOW_LATENCY", "Low-latency pacing", "0:Off|1:On (1 frame)|2:Ultra (0 queued)", "Caps GPU queue depth at present so keyboard, mouse and controller input feel much snappier (pair with Frame generation Off for lowest lag)."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
@@ -115,6 +116,7 @@ let memoryOptions = [
     Option("METAL_BUDGET_GB", "Metal budget (GB)", (4...48).map(String.init).joined(separator: "|")),
     Option("METAL_GOVERNOR", "Release unused textures"),
     Option("METAL_NO_APP_NAP", "Prevent App Nap"),
+    Option("NO_YIELD_TO_ZERO", "Fast thread yield", "1:On|0:Off", "Sets PTHREAD_YIELD_TO_ZERO=0 so macOS sched_yield() does not drop thread priority to zero under CPU load. Choose Off to restore macOS default."),
     Option("METAL_NO_CACHE", "Bypass shader cache"),
     Option("DIAGNOSTICS", "Build with diagnostics")
 ]
@@ -370,11 +372,13 @@ extension Settings {
     }
 }
 
-struct Settings: Codable {
+struct Settings {
     var exe = ""
     var folder = ""
     var profile = ""
     var keepLog = false
+    var modsEnabled = false
+    var modsDir = ""
     var values: [String: String] = [:]
     var extra: [String: String] = [:]
 
@@ -538,6 +542,12 @@ struct Settings: Codable {
         if !profile.isEmpty { result["WINMAC_TITLE_PROFILE"] = profile }
         if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
         if keepLog { result["WINMAC_METAL_HITCH_MS"] = "100" }
+        if modsEnabled {
+            result["WINMAC_MODS"] = "1"
+            if !modsDir.isEmpty {
+                result["WINMAC_MODS_DIR"] = "Z:" + modsDir.replacingOccurrences(of: "/", with: "\\")
+            }
+        }
         for (key, value) in extra where key == "WINEMSYNC" || Self.validCustomKey(key) {
             if !PadOptions.keys.contains(key) { result[key] = value }
         }
@@ -591,6 +601,12 @@ struct Settings: Codable {
             var dir: ObjCBool = false
             if !fm.fileExists(atPath: file, isDirectory: &dir) || !fm.isReadableFile(atPath: file) || dir.boolValue != (file == folder) {
                 return "Choose a readable path for \(file)."
+            }
+        }
+        if modsEnabled && !modsDir.isEmpty {
+            var dir: ObjCBool = false
+            if !fm.fileExists(atPath: modsDir, isDirectory: &dir) || !dir.boolValue || !fm.isReadableFile(atPath: modsDir) {
+                return "Choose a readable mods folder, or turn Mods off."
             }
         }
         if environment["BRIDGE_DIR"] == "metal-speaker-trial" {
@@ -866,6 +882,24 @@ struct Settings: Codable {
     }
 }
 
+extension Settings: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case exe, folder, profile, keepLog, modsEnabled, modsDir, values, extra
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        exe = try c.decode(String.self, forKey: .exe)
+        folder = try c.decode(String.self, forKey: .folder)
+        profile = try c.decode(String.self, forKey: .profile)
+        keepLog = try c.decode(Bool.self, forKey: .keepLog)
+        modsEnabled = try c.decodeIfPresent(Bool.self, forKey: .modsEnabled) ?? false
+        modsDir = try c.decodeIfPresent(String.self, forKey: .modsDir) ?? ""
+        values = try c.decode([String: String].self, forKey: .values)
+        extra = try c.decode([String: String].self, forKey: .extra)
+    }
+}
+
 // A trusted local wrapper can seed a separate set of launcher preferences.
 // Only read settings. Wine and its sandbox stay in the parent's environment.
 struct LaunchProfile {
@@ -901,6 +935,8 @@ struct LaunchProfile {
         settings.exe = current.exe
         settings.folder = current.folder
         settings.profile = current.profile
+        settings.modsEnabled = current.modsEnabled
+        settings.modsDir = current.modsDir
         return settings
     }
 }

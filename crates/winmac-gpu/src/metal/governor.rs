@@ -195,6 +195,14 @@ pub(crate) fn over() -> u64 {
     figures().map_or(0, |f| f.over(GROWN.load(Relaxed)))
 }
 
+/// Minimum texture growth since the last look before asking for an early
+/// eviction pass when the previous scan found no cold textures.
+const GROW_REASK_BYTES: u64 = 16 << 20;
+
+fn should_ask_pass(f: Figures, grown: u64, empty: bool) -> bool {
+    f.over(grown) > 0 && (!empty || grown >= GROW_REASK_BYTES)
+}
+
 /// A texture of `bytes` is made in the texture heaps: counted with the
 /// use until the next look, and past the target the eviction pass is asked
 /// for at the next frame.
@@ -203,7 +211,7 @@ pub(crate) fn growing(bytes: u64) {
         return;
     }
     let grown = GROWN.fetch_add(bytes, Relaxed) + bytes;
-    if figures().is_some_and(|f| f.over(grown) > 0) {
+    if figures().is_some_and(|f| should_ask_pass(f, grown, NO_COLD_TEXTURES.load(Relaxed))) {
         ASKED_PASS.store(true, Relaxed);
     }
 }
@@ -378,6 +386,17 @@ mod tests {
         assert!(needs_pass(10, true, true, true));
         assert!(!needs_pass(11, true, true, false));
         assert!(!needs_pass(15, false, false, false));
+    }
+
+    #[test]
+    fn growing_backs_off_after_empty_scan_until_significant_growth() {
+        let over = Figures::new(16 * GIB, 15 * GIB + 64 * MIB, 0);
+        assert!(should_ask_pass(over, 64 * 1024, false));
+        assert!(!should_ask_pass(over, 64 * 1024, true));
+        assert!(!should_ask_pass(over, GROW_REASK_BYTES - 1, true));
+        assert!(should_ask_pass(over, GROW_REASK_BYTES, true));
+        let under = Figures::new(16 * GIB, 12 * GIB, 0);
+        assert!(!should_ask_pass(under, GROW_REASK_BYTES, false));
     }
 
     const GIB: u64 = 1 << 30;

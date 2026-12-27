@@ -102,6 +102,9 @@ struct ConfigsPage: View {
     @State private var importText = ""
     /// The settings from before the last config was used, for Undo.
     @State private var undo: (settings: Settings, name: String)?
+    /// Short confirmation shown right inside the inspector so button clicks give immediate feedback where the user is looking.
+    @State private var inspectorNote: (id: String, text: String)?
+    @State private var savedID: String?
 
     private var list: [CommunityConfig] {
         let shown = store.configs.filter { c in
@@ -115,7 +118,6 @@ struct ConfigsPage: View {
     var body: some View {
         let shown = list
         GeometryReader { space in
-            let wide = space.size.width > 760
             VStack(spacing: 0) {
                 // The filters side by side need more room than the page has beside its details in a middling window.
                 bar(wide: space.size.width > 1020, count: shown.count)
@@ -141,6 +143,10 @@ struct ConfigsPage: View {
                     .help("Share the settings you play with now")
             }
             ToolbarItem {
+                Button("Save my settings…") { newName = ""; saving = true }
+                    .help("Save your current settings under My configs")
+            }
+            ToolbarItem {
                 Button { Task { await store.load() } } label: { Label("Load again", systemImage: "arrow.clockwise") }.disabled(store.loading)
             }
             ToolbarItem {
@@ -149,6 +155,10 @@ struct ConfigsPage: View {
             }
         }
         .task { await store.load() }
+        .onAppear {
+            s.forceResetIfDead()
+            s.readF10()
+        }
         .alert("Report this config", isPresented: Binding(get: { reporting != nil }, set: { if !$0 { reporting = nil } })) {
             TextField("What is wrong?", text: $reportReason)
             Button("Report", role: .destructive) {
@@ -321,6 +331,10 @@ struct ConfigsPage: View {
     private func detail(_ c: CommunityConfig?) -> some View {
         ScrollView {
             if let c {
+                let target = ConfigMapping.apply(c.switches, to: s.settings)
+                let changes = ConfigFacts.difference(from: s.settings, to: target, in: .app)
+                let f10Conflict = beaten(target)
+                let active = changes.isEmpty
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(c.title).font(.title3.bold()).wraps()
@@ -328,25 +342,47 @@ struct ConfigsPage: View {
                     }
                     HStack(spacing: 6) {
                         if c.verified { Tag("Maintainer tested", color: mint) }
+                        if active { Tag("In use", color: mint) }
                         Tag(fit(c))
                     }
-                    HStack {
-                        Button("Use these settings") { use(c.title, c.switches) }.disabled(s.running)
-                            .buttonStyle(Primary()).help(s.running ? "Stop the game first." : "Your settings are kept, so you can go back")
+                    HStack(spacing: 10) {
+                        if active {
+                            Label("In use", systemImage: "checkmark.circle.fill")
+                                .font(.headline).foregroundStyle(mint)
+                            if let undo {
+                                Button("Undo") {
+                                    s.settings = undo.settings
+                                    self.undo = nil
+                                    store.message = "Your earlier settings are back."
+                                    inspectorNote = (c.id, "Your earlier settings are back.")
+                                }.disabled(s.running)
+                            }
+                        } else {
+                            Button("Use these settings") { use(c.id, c.title, c.switches) }.disabled(s.running)
+                                .buttonStyle(Primary()).help(s.running ? "Stop the game first." : "Your settings are kept, so you can go back")
+                        }
+                    }
+                    if let note = inspectorNote, note.id == c.id {
+                        Text(note.text).font(.callout).foregroundStyle(mint).wraps()
+                    }
+                    if active && !f10Conflict.isEmpty {
+                        f10ConflictBanner(f10Conflict, id: c.id)
                     }
                     HStack {
                         Button { Task { await store.prefer(c) } } label: {
                             Label(c.preferred ? "Preferred" : "Prefer", systemImage: c.preferred ? "hand.thumbsup.fill" : "hand.thumbsup")
                         }.disabled(!store.online || c.mine)
                             .help(c.mine ? "Your own config" : "Tell others that it works well for you. Once per Mac.")
-                        Button("Save") {
+                        Button(savedID == c.id ? "Saved ✓" : "Save") {
                             store.save(SavedConfig(name: c.name, switches: c.switches))
+                            savedID = c.id
                             store.message = "Saved under My configs."
-                        }
+                            inspectorNote = (c.id, "Saved under My configs.")
+                        }.disabled(savedID == c.id)
                         Spacer()
                         Menu {
-                            Button("Copy the switch line") { copy(c.line) }
-                            Button("Copy link") { copy(store.client.link(c.id).absoluteString) }
+                            Button("Copy the switch line") { copy(c.line, id: c.id) }
+                            Button("Copy link") { copy(store.client.link(c.id).absoluteString, id: c.id) }
                             if store.online && !c.mine { Button("Report…") { reporting = c } }
                             if c.mine { Button("Remove from the community", role: .destructive) { Task { await store.unshare(c) } } }
                         } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("More")
@@ -364,23 +400,43 @@ struct ConfigsPage: View {
                         Fact("Added", (c.created?.formatted(date: .abbreviated, time: .omitted) ?? "") + (c.author.isEmpty ? "" : ", by \(c.author)"))
                     }
                     Divider()
-                    Changes(list: ConfigFacts.changes(applying: c.switches, to: s.settings, in: .app),
-                            beaten: beaten(ConfigMapping.apply(c.switches, to: s.settings)))
+                    Changes(list: changes, beaten: active ? [] : f10Conflict)
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+
+    private func f10ConflictBanner(_ wins: [F10Win], id: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(wins.count == 1
+                  ? "1 F10 choice in the game overrides this config"
+                  : "\(wins.count) F10 choices in the game override this config",
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.semibold)).foregroundStyle(warning).wraps()
+            ForEach(wins) { win in
+                Text("\(win.name): \(win.chosen) (F10) instead of \(win.asked)")
+                    .font(.caption).foregroundStyle(.secondary).wraps()
+            }
+            Button(wins.count == 1 ? "Clear F10 choice" : "Clear F10 choices") {
+                s.clearF10(wins)
+                inspectorNote = (id, "F10 overrides cleared. These settings will be used on the next start.")
+            }.disabled(s.running)
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func beaten(_ settings: Settings) -> [F10Win] {
         s.f10Wins(over: settings).filter { !ConfigMapping.personal.contains($0.id) }
     }
 
-    private func use(_ name: String, _ switches: [String: String]) {
+    private func use(_ id: String, _ name: String, _ switches: [String: String]) {
         let before = s.settings
         store.save(SavedConfig(name: "Before \(name)", from: before, backup: true))
         s.settings = ConfigMapping.apply(switches, to: before)
         undo = (before, name)
         store.message = "You now play with “\(name)”. Your earlier settings are in My configs."
+        inspectorNote = (id, "Applied. Your earlier settings were backed up under My configs.")
     }
 
     // MARK: My configs
@@ -416,18 +472,47 @@ struct ConfigsPage: View {
         ScrollView {
             if let c {
                 let line = SwitchLine.format(c.switches)
+                let target = c.apply(to: s.settings)
+                let changes = ConfigFacts.difference(from: s.settings, to: target, in: .app)
+                let f10Conflict = beaten(target)
+                let active = changes.isEmpty
                 VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(c.name).font(.title3.bold()).wraps()
                         Text(ConfigTitle.of(c.switches)).foregroundStyle(.secondary).wraps()
                     }
-                    Button("Use these settings") {
-                        let before = s.settings
-                        store.save(SavedConfig(name: "Before \(c.name)", from: before, backup: true))
-                        s.settings = c.apply(to: before)
-                        undo = (before, c.name)
-                        store.message = "You now play with “\(c.name)”. Your earlier settings are in My configs."
-                    }.buttonStyle(Primary()).disabled(s.running)
+                    HStack(spacing: 10) {
+                        if active {
+                            Label("In use", systemImage: "checkmark.circle.fill")
+                                .font(.headline).foregroundStyle(mint)
+                            if let undo {
+                                Button("Undo") {
+                                    s.settings = undo.settings
+                                    self.undo = nil
+                                    store.message = "Your earlier settings are back."
+                                    inspectorNote = (c.id.uuidString, "Your earlier settings are back.")
+                                }.disabled(s.running)
+                            }
+                        } else {
+                            Button("Use these settings") {
+                                let before = s.settings
+                                let backupName = c.backup ? "Previous settings" : "Before \(c.name)"
+                                let backup = SavedConfig(name: backupName, from: before, backup: true)
+                                store.save(backup)
+                                s.settings = c.apply(to: before)
+                                if c.backup { mineSelection = backup.id }
+                                undo = (before, c.name)
+                                store.message = "You now play with “\(c.name)”. Your earlier settings are in My configs."
+                                inspectorNote = ((c.backup ? backup.id : c.id).uuidString, "Applied. Ready to play with these settings.")
+                            }.buttonStyle(Primary()).disabled(s.running)
+                        }
+                    }
+                    if let note = inspectorNote, note.id == c.id.uuidString {
+                        Text(note.text).font(.callout).foregroundStyle(mint).wraps()
+                    }
+                    if active && !f10Conflict.isEmpty {
+                        f10ConflictBanner(f10Conflict, id: c.id.uuidString)
+                    }
                     HStack {
                         Button("Share…") { sharing = c }
                             .disabled(line.isEmpty || c.sharedID != nil || !store.online)
@@ -435,14 +520,13 @@ struct ConfigsPage: View {
                         Button("Rename…") { newName = c.name; renaming = c }
                         Spacer()
                         Menu {
-                            Button("Copy the switch line") { copy(line) }.disabled(line.isEmpty)
-                            if let id = c.sharedID { Button("Copy community link") { copy(store.client.link(id).absoluteString) } }
+                            Button("Copy the switch line") { copy(line, id: c.id.uuidString) }.disabled(line.isEmpty)
+                            if let id = c.sharedID { Button("Copy community link") { copy(store.client.link(id).absoluteString, id: c.id.uuidString) } }
                             Button("Delete", role: .destructive) { store.remove(c) }
                         } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("More")
                     }
                     Divider()
-                    Changes(list: ConfigFacts.difference(from: s.settings, to: c.apply(to: s.settings), in: .app),
-                            beaten: beaten(c.apply(to: s.settings)))
+                    Changes(list: changes, beaten: active ? [] : f10Conflict)
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -470,10 +554,11 @@ struct ConfigsPage: View {
         }.padding(22).frame(width: 520)
     }
 
-    private func copy(_ text: String) {
+    private func copy(_ text: String, id: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         store.message = "Copied."
+        inspectorNote = (id, "Copied to clipboard.")
     }
 }
 

@@ -194,7 +194,7 @@ final class Session: ObservableObject {
 
     func choose(_ kind: String) {
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = kind == "folder"
+        panel.canChooseDirectories = kind == "folder" || kind == "mods"
         panel.canChooseFiles = !panel.canChooseDirectories
         if kind == "loader" {
             panel.allowedContentTypes = [.applicationBundle, .zip]
@@ -203,6 +203,10 @@ final class Session: ObservableObject {
             let ext = kind == "arm64dmg" ? "dmg" : kind
             panel.allowedContentTypes = [UTType(filenameExtension: ext) ?? .data]
         }
+        if kind == "mods" {
+            panel.prompt = "Use Mods Folder"
+            panel.message = "Choose the folder containing your .dll and .asi mod plugins."
+        }
         guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
         switch kind {
         case "dmg": dmg = url
@@ -210,6 +214,9 @@ final class Session: ObservableObject {
         case "loader": arm64Loader = url
         case "provisionprofile": arm64Profile = url
         case "folder": settings.folder = url.path
+        case "mods":
+            settings.modsDir = url.path
+            settings.modsEnabled = true
         case "toml": settings.profile = url.path
         default:
             settings.exe = url.path
@@ -218,6 +225,7 @@ final class Session: ObservableObject {
     }
 
     func refresh() {
+        forceResetIfDead()
         guard let log, let file = try? FileHandle(forReadingFrom: log) else { return }
         defer { try? file.close() }
         guard let end = try? file.seekToEnd() else { return }
@@ -230,6 +238,21 @@ final class Session: ObservableObject {
 
     func cleanUp() {
         if temporary, !running, let log { try? fm.removeItem(at: log) }
+    }
+
+    /// Clears the running flag when the process is no longer alive (e.g. after a Wine crash that skipped the
+    /// termination handler). Safe to call at any time.
+    func forceResetIfDead() {
+        guard running else { return }
+        if let task, task.isRunning { return }
+        timer?.invalidate()
+        running = false
+        settingUp = false
+        benchmarking = false
+        installingEngine = false
+        self.task = nil
+        status = "Stopped"
+        readF10()
     }
 
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {

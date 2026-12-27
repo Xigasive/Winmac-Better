@@ -101,6 +101,14 @@ struct PlayPage: View {
 
     private var hero: some View {
         VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Tag("WinMac-Better", color: mint)
+                if s.settings.modsEnabled {
+                    let count = ModFolderSnapshot.scan(s.settings.modsDir).activeCount
+                    Tag(count > 0 ? "Mods: \(count) active" : "Mods On", color: .white)
+                }
+                Spacer()
+            }
             Spacer(minLength: 0)
             Text(game).font(.system(size: 34, weight: .bold)).lineLimit(1).truncationMode(.middle).foregroundStyle(.white)
             Text(s.running ? s.status : s.needsSetup ? "Finish the setup first. It is a one-time job."
@@ -112,7 +120,11 @@ struct PlayPage: View {
                     Label(s.running ? "View log" : s.needsSetup ? "Set up WinMac" : s.settings.exe.isEmpty ? "Choose .exe" : "Play",
                           systemImage: s.running ? "text.alignleft" : s.needsSetup ? "arrow.down.circle" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
                 }.buttonStyle(Primary()).keyboardShortcut(.return, modifiers: .command)
-                if !s.settings.exe.isEmpty && !s.running {
+                if s.running {
+                    Button("Stop") { s.forceResetIfDead() }
+                        .buttonStyle(.plain).foregroundStyle(.white.opacity(0.9))
+                        .help("Clear the running state if the game is no longer open")
+                } else if !s.settings.exe.isEmpty {
                     Button("Change game…") { s.choose("exe") }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.9))
                 }
             }.padding(.top, 4)
@@ -227,6 +239,17 @@ struct PlayPage: View {
             }
             check(controllers == 0 ? "No controller connected. Keyboard and mouse work" : controllers == 1 ? "Controller connected" : "\(controllers) controllers connected",
                   symbol: controllers == 0 ? "keyboard" : nil)
+            if s.settings.modsEnabled {
+                let snap = ModFolderSnapshot.scan(s.settings.modsDir)
+                HStack(spacing: 8) {
+                    check(snap.exists
+                          ? "Mods enabled (\(snap.activeCount) plugin\(snap.activeCount == 1 ? "" : "s") active)"
+                          : "Mods enabled, but the selected folder is missing",
+                          good: snap.exists, symbol: snap.exists ? "puzzlepiece.extension.fill" : nil)
+                    Spacer(minLength: 4)
+                    Button("Manage") { open(.mods) }.buttonStyle(.link)
+                }
+            }
             // While the game runs it is itself the largest of them.
             if !s.running, let largest = apps.first {
                 check(apps.count == 1 ? "\(largest.name) uses \(largest.size) of memory"

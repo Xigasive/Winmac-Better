@@ -29,8 +29,10 @@ struct Panel<Content: View>: View {
 extension View {
     func card(selected: Bool = false) -> some View {
         background(selected ? AnyShapeStyle(mint.opacity(0.13)) : AnyShapeStyle(Color.primary.opacity(0.045)),
-                   in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? AnyShapeStyle(mint) : AnyShapeStyle(.separator)))
+                   in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(selected ? AnyShapeStyle(mint.opacity(0.85)) : AnyShapeStyle(.separator.opacity(0.75)),
+                              lineWidth: selected ? 1.5 : 1))
     }
 
     /// Text that may use as many lines as it needs.
@@ -41,8 +43,35 @@ struct Primary: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.headline).foregroundStyle(onMint)
-            .padding(.horizontal, 22).frame(height: 40)
-            .background(mint.opacity(!enabled ? 0.4 : configuration.isPressed ? 0.7 : 1), in: Capsule())
+            .padding(.horizontal, 22).frame(height: 38)
+            .background(
+                LinearGradient(
+                    colors: [mint, mint.opacity(0.86)],
+                    startPoint: .top, endPoint: .bottom
+                )
+                .opacity(!enabled ? 0.38 : configuration.isPressed ? 0.72 : 1),
+                in: Capsule()
+            )
+            .overlay(Capsule().strokeBorder(.white.opacity(enabled ? 0.18 : 0), lineWidth: 1))
+            .contentShape(Capsule())
+    }
+}
+
+struct QuickChip: ButtonStyle {
+    var active = false
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.callout.weight(.medium))
+            .foregroundStyle(active ? AnyShapeStyle(onMint) : AnyShapeStyle(.primary))
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(
+                active ? AnyShapeStyle(mint) : AnyShapeStyle(Color.primary.opacity(configuration.isPressed ? 0.14 : 0.07)),
+                in: Capsule()
+            )
+            .overlay(Capsule().strokeBorder(active ? AnyShapeStyle(mint) : AnyShapeStyle(.separator.opacity(0.6)), lineWidth: 1))
+            .opacity(enabled ? 1 : 0.45)
+            .contentShape(Capsule())
     }
 }
 

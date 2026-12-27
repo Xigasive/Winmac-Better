@@ -728,6 +728,41 @@ fn evict_remade() {
     drop(dropped);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EvictPolicy {
+    unused_high: u64,
+    unused_low: u64,
+    cold_high: usize,
+    cold_low: usize,
+    max_evict: usize,
+}
+
+fn evict_policy(governor_on: bool, over: u64, cold_count: usize) -> EvictPolicy {
+    if governor_on {
+        // Under the memory governor, tens of thousands of tiny cold textures can
+        // fragment texture heaps long before their sum reaches 256 MiB. Sweep
+        // earlier by both byte total and entry count, and drain faster when a
+        // backlog forms or device memory is past the governor's target.
+        const COLD_HIGH: usize = 2048;
+        let max_evict = if over > 0 || cold_count > COLD_HIGH { 1024 } else { 256 };
+        EvictPolicy {
+            unused_high: 64 << 20,
+            unused_low: 16 << 20,
+            cold_high: COLD_HIGH,
+            cold_low: 512,
+            max_evict,
+        }
+    } else {
+        EvictPolicy {
+            unused_high: 256 << 20,
+            unused_low: 64 << 20,
+            cold_high: usize::MAX,
+            cold_low: usize::MAX,
+            max_evict: 256,
+        }
+    }
+}
+
 /// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
 /// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
 ///
@@ -741,8 +776,6 @@ pub(crate) fn evict_unused(frame: u64) {
     evict_stale_pool();
     evict_remade();
     super::poolheap::frame(frame);
-    const UNUSED_HIGH: u64 = 256 << 20;
-    const UNUSED_LOW: u64 = 64 << 20;
     const TOTAL_HIGH: u64 = 3 << 30;
     const MIN_AGE: u64 = 30;
     let (live_b, unused_b, mut cands) = {
@@ -792,20 +825,24 @@ pub(crate) fn evict_unused(frame: u64) {
         crate::list::metal::trim_rect_arenas(frame);
         crate::texback::trim_metal_free(frame);
     }
-    const MAX_EVICT_PER_PASS: usize = 256;
-    let fixed = unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH;
+    let policy = evict_policy(super::governor::on(), over, cands.len());
+    let fixed = unused_b > policy.unused_high || live_b + unused_b > TOTAL_HIGH || cands.len() > policy.cold_high;
     if fixed || over > 0 {
         drain_depth_twin_pool();
     }
     if (fixed || over > 0) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
+        let mut rem_cold = cands.len();
         // Let go so far, and of that what the thresholds alone would have kept.
         let (mut gone_b, mut for_target) = (0u64, [0u64; 2]);
         let mut evicted = Vec::new();
         for (_, k, mem, sz) in cands {
-            let fixed_done = !fixed || (rem_unused <= UNUSED_LOW && live_b + rem_unused <= TOTAL_HIGH);
-            if (fixed_done && gone_b >= over) || evicted.len() >= MAX_EVICT_PER_PASS {
+            let fixed_done = !fixed
+                || (rem_unused <= policy.unused_low
+                    && live_b + rem_unused <= TOTAL_HIGH
+                    && rem_cold <= policy.cold_low);
+            if (fixed_done && gone_b >= over) || evicted.len() >= policy.max_evict {
                 break;
             }
             let mut s = shard(mem).0.write().unwrap_or_else(|e| e.into_inner());
@@ -818,6 +855,7 @@ pub(crate) fn evict_unused(frame: u64) {
                 t.evicted.store(true, Ordering::Release);
                 s.remove_by_memory(mem, &k);
                 rem_unused = rem_unused.saturating_sub(sz);
+                rem_cold = rem_cold.saturating_sub(1);
                 gone_b += sz;
                 if fixed_done {
                     for_target = [for_target[0] + 1, for_target[1] + sz];
@@ -5335,5 +5373,27 @@ mod tests {
         }
         drain_depth_twin_pool();
         assert!(DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[test]
+    fn evict_policy_tightens_thresholds_and_count_cap_under_governor() {
+        let off = evict_policy(false, 0, 50_000);
+        assert_eq!(off.unused_high, 256 << 20);
+        assert_eq!(off.unused_low, 64 << 20);
+        assert_eq!(off.cold_high, usize::MAX);
+        assert_eq!(off.max_evict, 256);
+
+        let calm = evict_policy(true, 0, 100);
+        assert_eq!(calm.unused_high, 64 << 20);
+        assert_eq!(calm.unused_low, 16 << 20);
+        assert_eq!(calm.cold_high, 2048);
+        assert_eq!(calm.cold_low, 512);
+        assert_eq!(calm.max_evict, 256);
+
+        let backlog = evict_policy(true, 0, 40_000);
+        assert_eq!(backlog.max_evict, 1024);
+
+        let over = evict_policy(true, 1 << 20, 100);
+        assert_eq!(over.max_evict, 1024);
     }
 }

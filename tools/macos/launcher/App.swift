@@ -6,12 +6,15 @@ struct WinMacApp: App {
     @StateObject private var session = Session()
     @StateObject private var updater = Updater()
     var body: some Scene {
-        Window("WinMac", id: "main") {
+        Window("WinMac-Better", id: "main") {
             Launcher(s: session, updater: updater)
                 .onAppear { if !session.profile.isolated { updater.check() } }
                 .frame(minWidth: 1000, minHeight: 640)
                 .tint(mint)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in session.readF10() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    session.forceResetIfDead()
+                    session.readF10()
+                }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in session.cleanUp() }
         }
         .defaultSize(width: 1280, height: 820)
@@ -21,7 +24,7 @@ struct WinMacApp: App {
             CommandGroup(after: .appInfo) {
                 Button(updater.checking ? "Checking for Updates…" : "Check for Updates…") {
                     updater.check(manual: true)
-                    NSApp.windows.first { $0.title == "WinMac" }?.makeKeyAndOrderFront(nil)
+                    NSApp.windows.first { $0.title == "WinMac-Better" }?.makeKeyAndOrderFront(nil)
                 }.disabled(updater.checking || updater.installing)
             }
         }
@@ -29,16 +32,17 @@ struct WinMacApp: App {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case play = "Play", settings = "Settings", controls = "Controls", configs = "Configs", benchmarks = "Benchmarks"
+    case play = "Play", settings = "Settings", controls = "Controls", mods = "Mods", configs = "Configs", benchmarks = "Benchmarks"
     case setup = "Setup", switches = "All switches", log = "Log", help = "Help"
     var id: String { rawValue }
-    static let main: [Page] = [.play, .settings, .controls, .configs, .benchmarks]
+    static let main: [Page] = [.play, .settings, .controls, .mods, .configs, .benchmarks]
     static let tools: [Page] = [.setup, .switches, .log, .help]
     var icon: String {
         switch self {
         case .play: "play.fill"
         case .settings: "slider.horizontal.3"
         case .controls: "gamecontroller"
+        case .mods: "puzzlepiece.extension"
         case .configs: "square.grid.2x2"
         case .benchmarks: "gauge.with.dots.needle.50percent"
         case .setup: "arrow.down.circle"
@@ -49,7 +53,8 @@ enum Page: String, CaseIterable, Identifiable {
     }
     var subtitle: String {
         switch self {
-        case .settings: "Saved as you change them. Used the next time you play."
+        case .settings: "Quick tune presets, live search and fine controls. Saved automatically."
+        case .mods: "Manage your .dll and .asi plugins from one folder."
         case .configs: "Settings that players share"
         case .switches: "For testing and fine tuning. Most players only need Settings."
         default: ""
@@ -106,17 +111,29 @@ struct Launcher: View {
         List(selection: $page) {
             Section { ForEach(Page.main, id: \.self) { item($0) } }
             Section("This Mac") { ForEach(Page.tools, id: \.self) { item($0) } }
-            Section("WinMac") {
+            Section("WinMac-Better") {
                 link("Community", "person.2", "https://fluxer.gg/z1ZmC3sG")
             }
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .top, spacing: 0) { brandHeader }
         .safeAreaInset(edge: .bottom) { mac }
+    }
+
+    private var brandHeader: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "mountain.2.fill").foregroundStyle(mint)
+            Text("WinMac-Better").font(.headline.weight(.bold))
+            Spacer()
+        }
+        .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 6)
     }
 
     private func item(_ page: Page) -> some View {
         Label(page.rawValue, systemImage: page.icon)
-            .badge(page == .setup && s.needsSetup ? Text("!") : page == .log && s.running ? Text(s.settingUp ? "Setup" : s.benchmarking ? "Benchmark" : "Playing") : nil)
+            .badge(page == .setup && s.needsSetup ? Text("!")
+                   : page == .mods && s.settings.modsEnabled ? Text("On")
+                   : page == .log && s.running ? Text(s.settingUp ? "Setup" : s.benchmarking ? "Benchmark" : "Playing") : nil)
             .tag(page as Page?)
     }
 
@@ -125,18 +142,22 @@ struct Launcher: View {
     }
 
     private var mac: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text("WinMac-Better").font(.caption.weight(.bold)).foregroundStyle(mint)
+                Spacer()
+                if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+                    Text("v" + version).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
             Text("\(MacHardware.chipName.isEmpty ? "This Mac" : MacHardware.chipName), \(MacHardware.ramGB) GB").font(.callout.weight(.semibold))
             Text(MacHardware.kind.isEmpty ? "macOS \(MacHardware.macOS)" : "\(MacHardware.kind), macOS \(MacHardware.macOS)")
-            HStack {
-                Text(s.status)
-                Spacer()
-                if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String { Text("v" + version) }
-            }
+            Text(s.status)
         }
         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.6)))
         .padding(10)
     }
 
@@ -163,6 +184,7 @@ struct Launcher: View {
                     }
                 }
             }
+        case .mods: ModsPage(s: s)
         case .configs: ConfigsPage(s: s)
         case .benchmarks: BenchmarksPage(s: s) { page = $0 }
         case .setup: PageBody { system }

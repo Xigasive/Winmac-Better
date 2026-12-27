@@ -282,6 +282,11 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
 else
     export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-play}"
 fi
+# Prevent macOS libpthread sched_yield() from depressing thread priority to 0 under CPU contention.
+# WINMAC_NO_YIELD_TO_ZERO=0 restores macOS default sched_yield() behaviour; an explicit PTHREAD_YIELD_TO_ZERO wins.
+if [ -z "${PTHREAD_YIELD_TO_ZERO+x}" ] && [ "${WINMAC_NO_YIELD_TO_ZERO:-1}" != 0 ]; then
+    export PTHREAD_YIELD_TO_ZERO=0
+fi
 # Saves, F10 settings and controls.ini live in one folder outside every Wine prefix, so Rosetta 2 and native ARM64
 # Wine see the same saves (tools/macos/saves-folder.sh; it brings in each prefix's saves once and never deletes any).
 # WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml keep the data where they say.
@@ -301,6 +306,9 @@ export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${W
 # while metal-bridge.sh converts Z:\... back to POSIX automatically.
 case "${WINMAC_CACHE_DIR:-}" in
     /*) export WINMAC_CACHE_DIR="Z:$(printf '%s' "$WINMAC_CACHE_DIR" | tr '/' '\\')" ;;
+esac
+case "${WINMAC_MODS_DIR:-}" in
+    /*) export WINMAC_MODS_DIR="Z:$(printf '%s' "$WINMAC_MODS_DIR" | tr '/' '\\')" ;;
 esac
 # Wine prefers raw HID for Sony pads, hiding them from XInput. Use SDL in our
 # dedicated play prefix only. Respect an existing explicit choice (including 0).

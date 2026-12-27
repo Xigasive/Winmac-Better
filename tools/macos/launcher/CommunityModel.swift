@@ -245,7 +245,7 @@ enum ConfigMapping {
     /// Switches that describe one machine's install or session, or that the launcher adds by itself.
     static let machine: Set<String> = [
         "WINMAC_TITLE_PROFILE", "WINMAC_GAME_DIR", "WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR",
-        "WINMAC_METAL_HITCH_MS", "WINMAC_GPU", "RAYS_PLUS", "BRIDGE_DIR", runtimeKey,
+        "WINMAC_METAL_HITCH_MS", "WINMAC_GPU", "RAYS_PLUS", "BRIDGE_DIR", "WINMAC_MODS", "WINMAC_MODS_DIR", runtimeKey,
     ]
 
     /// The Wine runtime choice (Rosetta or native ARM64) depends on what this Mac has installed: kept on apply.
@@ -325,11 +325,13 @@ struct SavedConfig: Codable, Identifiable, Equatable {
         extra = applied.extra
     }
 
-    /// Restores these launch options; the game and its folder stay as they are.
+    /// Restores these launch options; the game, its folder, Wine runtime and any controls not stored here stay as they are.
     func apply(to current: Settings) -> Settings {
         var out = current
-        out.values = values
-        out.extra = extra
+        let keepValues = current.values.filter { ConfigMapping.personal.contains($0.key) }
+        let keepExtra = current.extra.filter { ConfigMapping.personal.contains($0.key) }
+        out.values = keepValues.merging(values) { _, saved in saved }
+        out.extra = keepExtra.merging(extra) { _, saved in saved }
         out.values[ConfigMapping.runtimeKey] = current.values[ConfigMapping.runtimeKey]
         return out
     }

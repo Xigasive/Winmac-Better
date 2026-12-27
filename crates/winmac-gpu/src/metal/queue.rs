@@ -207,6 +207,10 @@ static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
+/// Metal command-buffer serial recorded at the most recently encoded present,
+/// used by `WINMAC_LOW_LATENCY` to cap GPU frame backlog without blocking the
+/// current frame's submission.
+static LAST_PRESENT_SERIAL: AtomicU64 = AtomicU64::new(0);
 static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
 /// Wakes the completion thread when something is owed, or work stays held.
 static OWING: Condvar = Condvar::new();
@@ -254,6 +258,9 @@ fn note_present_on_submit(frame: u64) {
         return;
     }
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
+    if last != 0 {
+        LAST_PRESENT_SERIAL.store(last, Ordering::Release);
+    }
     let t = stats_timing_on().then(std::time::Instant::now);
     super::memory::reap(frame, last);
     if let Some(t) = t {
@@ -297,7 +304,7 @@ pub(crate) fn present(
         crate::advisor::record_frame(frame, t0.elapsed().as_secs_f64() * 1000.0);
         return;
     }
-    {
+    let prev_serial = {
         let depth = present_depth();
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
         let wait_start = (*pending >= depth && stats_timing_on()).then(std::time::Instant::now);
@@ -307,9 +314,15 @@ pub(crate) fn present(
         if let Some(t) = wait_start {
             PRESENT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+        let prev = LAST_PRESENT_SERIAL.load(Ordering::Acquire);
         *pending += 1;
-    }
+        prev
+    };
     enqueue_submit(SubmitJob::Present { frame, size, texture, pq, overlay });
+    let ll = low_latency_mode();
+    if ll > 0 {
+        wait_low_latency(m, prev_serial, ll);
+    }
 }
 
 /// One-shot full-resolution texture readback for photo mode PNG export. `pq`:
@@ -389,6 +402,46 @@ fn present_depth() -> u64 {
         }
         depth
     })
+}
+
+fn parse_low_latency(value: Option<&str>) -> u8 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true") => 1,
+        Some("2" | "ultra") => 2,
+        _ => 0,
+    }
+}
+
+/// `WINMAC_LOW_LATENCY` (0 off, 1 = max 1 GPU frame in flight / Reflex-style
+/// pacing, 2 = ultra / wait for the current frame). Caps GPU command-queue
+/// backlog at present so input is sampled just before the next frame begins.
+fn low_latency_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_low_latency(std::env::var("WINMAC_LOW_LATENCY").ok().as_deref());
+        if mode == 1 {
+            tracing::info!("WINMAC_LOW_LATENCY=1: capping GPU frame queue to 1 in-flight frame at present");
+        } else if mode == 2 {
+            tracing::info!("WINMAC_LOW_LATENCY=2: ultra low-latency pacing (waiting for current frame at present)");
+        }
+        mode
+    })
+}
+
+fn wait_low_latency(m: &super::Metal, prev_serial: u64, mode: u8) {
+    const TIMEOUT: Duration = Duration::from_millis(250);
+    if m.errors() > 0 {
+        return;
+    }
+    let target = if mode >= 2 {
+        flush_submits();
+        LAST_PRESENT_SERIAL.load(Ordering::Acquire)
+    } else {
+        prev_serial
+    };
+    if target != 0 && m.completed() < target && m.errors() == 0 {
+        let _ = m.wait(target, TIMEOUT);
+    }
 }
 
 /// Diagnostic (`WINMAC_METAL_SYNC=1`, off by default): each submission
@@ -1271,5 +1324,18 @@ mod tests {
 
         owed.pop_front();
         assert!(can_pay_immediately(&owed, 5, 5));
+    }
+
+    #[test]
+    fn parse_low_latency_accepts_numeric_and_named_modes() {
+        assert_eq!(parse_low_latency(None), 0);
+        assert_eq!(parse_low_latency(Some("")), 0);
+        assert_eq!(parse_low_latency(Some("0")), 0);
+        assert_eq!(parse_low_latency(Some("off")), 0);
+        assert_eq!(parse_low_latency(Some("1")), 1);
+        assert_eq!(parse_low_latency(Some("on")), 1);
+        assert_eq!(parse_low_latency(Some(" true ")), 1);
+        assert_eq!(parse_low_latency(Some("2")), 2);
+        assert_eq!(parse_low_latency(Some("ultra")), 2);
     }
 }

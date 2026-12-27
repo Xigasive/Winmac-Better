@@ -7,32 +7,86 @@ struct SettingsPage: View {
     /// The option whose explanation shows. The launcher keeps it while another page is open.
     @Binding var selection: String?
     @State private var tab = SettingsTab.picture
+    @State private var search = ""
+    @State private var onlyChanged = false
+    @State private var tuneNote: String?
+    @State private var tuneUndo: Settings?
     @AppStorage("settingsInspector") private var inspector = true
 
-    private var shown: [Option] {
+    private var allVisibleOptions: [Option] {
         let active = Set(s.settings.active.map(\.id))
-        return tab.options.filter { option in
-            // Options of a lighting mode that is not chosen would only confuse; the others stay, dimmed.
-            active.contains(option.id) || !(compute + hybrid).contains { $0.id == option.id }
+        let base = search.isEmpty ? tab.options : SettingsTab.allCases.flatMap(\.options)
+        return base.filter { option in
+            let available = active.contains(option.id) || !(compute + hybrid).contains { $0.id == option.id }
+            guard available else { return false }
+            if onlyChanged && s.settings.values[option.id] == nil { return false }
+            if !search.isEmpty {
+                let info = Catalogue.app[option.id]
+                let hay = "\(option.name) \(option.id) \(option.hint) \(info?.summary ?? "")"
+                return search.split(separator: " ").allSatisfy { hay.localizedCaseInsensitiveContains($0) }
+            }
+            return true
+        }
+    }
+
+    private var shown: [Option] { allVisibleOptions }
+
+    private var totalChanged: Int {
+        SettingsTab.allCases.flatMap(\.options).filter { s.settings.values[$0.id] != nil }.count
+    }
+
+    private func changedCount(in section: SettingsTab) -> Int {
+        section.options.filter { s.settings.values[$0.id] != nil }.count
+    }
+
+    private func icon(for section: SettingsTab) -> String {
+        switch section {
+        case .picture: "display"
+        case .world: "globe.americas"
+        case .effects: "sparkles"
+        case .speed: "bolt.fill"
+        case .game: "gamecontroller"
         }
     }
 
     var body: some View {
         PageBody {
             F10Note(s: s, wins: s.f10Wins().filter { !ConfigMapping.personal.contains($0.id) })
-            if tab == .picture { FramePath(settings: s.settings) }
-            // In a narrow window the five tabs do not fit beside the explanation: a menu takes their place.
-            ViewThatFits(in: .horizontal) {
-                sections.pickerStyle(.segmented).labelsHidden().fixedSize()
-                sections.pickerStyle(.menu).fixedSize()
-            }
-            VStack(spacing: 0) {
-                ForEach(shown) { option in
-                    if option.id != shown.first?.id { Divider().padding(.leading, 16) }
-                    OptionRow(s: s, option: option, selected: selection == option.id) { selection = option.id; inspector = true }
+            quickTuneBar
+            if search.isEmpty && tab == .picture { FramePath(settings: s.settings) }
+            if search.isEmpty {
+                sectionBar
+            } else {
+                HStack {
+                    Text("Searching all sections · \(shown.count) match\(shown.count == 1 ? "" : "es")")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Clear search") { search = "" }.buttonStyle(.link)
                 }
-            }.card().clipShape(RoundedRectangle(cornerRadius: 12))
-            extras
+            }
+            if shown.isEmpty {
+                Panel {
+                    HStack(spacing: 10) {
+                        Image(systemName: "slider.horizontal.3").foregroundStyle(.secondary)
+                        Text(onlyChanged ? "No changed settings in this view." : "No setting matches “\(search)”.")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if onlyChanged { Button("Show all") { onlyChanged = false } }
+                        if !search.isEmpty { Button("Clear search") { search = "" } }
+                    }
+                }
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(shown) { option in
+                        if option.id != shown.first?.id { Divider().padding(.leading, 16) }
+                        OptionRow(s: s, option: option, selected: selection == option.id,
+                                  sectionBadge: search.isEmpty ? nil : SettingsTab.holding(option.id)?.rawValue) {
+                            selection = option.id; inspector = true
+                        }
+                    }
+                }.card().clipShape(RoundedRectangle(cornerRadius: 14))
+            }
+            if search.isEmpty { extras }
         }
         .inspector(isPresented: $inspector) {
             Explanation(s: s, option: shown.first { $0.id == selection } ?? shown.first)
@@ -51,8 +105,178 @@ struct SettingsPage: View {
         .onChange(of: tab) { if !shown.contains(where: { $0.id == selection }) { selection = shown.first?.id } }
     }
 
-    private var sections: some View {
-        Picker("Section", selection: $tab) { ForEach(SettingsTab.allCases) { Text($0.rawValue).tag($0) } }
+    private var quickTuneBar: some View {
+        Panel(spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "wand.and.stars").foregroundStyle(mint)
+                Text("Quick Tune").font(.headline)
+                if totalChanged > 0 { Tag("\(totalChanged) changed", color: mint) }
+                Spacer()
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Search settings…", text: $search)
+                        .textFieldStyle(.plain)
+                        .frame(width: 170)
+                    if !search.isEmpty {
+                        Button { search = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }.buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+                Toggle("Changed only", isOn: $onlyChanged).toggleStyle(.checkbox).fixedSize()
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        var switches: [String: String?] = [
+                            "WINMAC_SET": "16gb",
+                            "WINMAC_PREBUILT": "0",
+                            "WINMAC_METAL_GOVERNOR": "1",
+                            "WINMAC_METAL_GOVERNOR_GB": nil,
+                            "WINMAC_METAL_ASYNC_REAP": "0",
+                            "WINMAC_METAL_EVICT_IDLE_WRAPS": "1",
+                            "WINMAC_METAL_ALIAS_LAZY": "1",
+                            "WINMAC_METAL_TEX_HEAP_CACHE": "1",
+                            "WINMAC_METAL_TEX_MIP_DROP": "1",
+                            "WINMAC_METAL_BUF_HEAP_MB": "32",
+                            "WINMAC_NATIVE_ATOMICS": "1",
+                            "WINMAC_STREAM_BUDGET": nil,
+                            "WINMAC_MAPDATA_BUDGET": "80",
+                            "WINMAC_DSTORAGE_MEMCACHE_MB": "128",
+                            "WINMAC_KEPT_MIPS_MB": "224",
+                            "WINMAC_ELASTIC_CUT_MB": "512",
+                            "WINMAC_FIDELITYFX_METALFX": "temporal",
+                            "WINMAC_METALFX_FG": "0",
+                            "WINMAC_LOW_LATENCY": "1",
+                            "WINMAC_STEER_RAMP": "0",
+                            "RAYS": "0",
+                            "WINMAC_AMBIENT": "1",
+                            "WINMAC_DEPTH_OF_FIELD": "0",
+                            "WINMAC_HEAT_HAZE": "0",
+                            "WINMAC_OUTPUT": "1280x720",
+                            "WINMAC_UPSCALER_MODE": "50%",
+                            "WINMAC_METAL_RETINA": "0",
+                            "WINMAC_CROWD_DENSITY": "0.2",
+                            "WINMAC_TRAFFIC_DENSITY": "0.2",
+                            "WINMAC_DRAW_SCALE": "0.5",
+                            "WINMAC_NO_YIELD_TO_ZERO": "1",
+                        ]
+                        if Settings.arm64Supported && s.arm64Installed && s.arm64CrossArch {
+                            switches[wineRuntime.id] = "arm64-crossarch"
+                        }
+                        applyTune("16 GB Low-RAM + Low-Lag (ARM64EC)", switches, enableLog: true)
+                    } label: {
+                        Label("16 GB Low-RAM", systemImage: "memorychip.fill")
+                    }.buttonStyle(QuickChip()).disabled(s.running)
+                        .help("Native ARM64EC low-RAM + low-lag: FG off, Low-Latency pacing, instant steering, 50% 720p, full streaming + 224 MB mip cache, map load boost, fast fill light, DoF/haze off, 32 MB buffer heaps and session logging")
+
+                    Button { applyTune("Air / 16 GB Smooth", [
+                        "WINMAC_OUTPUT": "1280x720", "RAYS": "0", "WINMAC_UPSCALER_MODE": "quality",
+                        "WINMAC_FIDELITYFX_METALFX": "temporal", "WINMAC_SET": "16gb", "WINMAC_METAL_RETINA": "0",
+                        "WINMAC_CROWD_DENSITY": "0.2", "WINMAC_TRAFFIC_DENSITY": "0.2", "WINMAC_DRAW_SCALE": "0.5",
+                        "WINMAC_NO_YIELD_TO_ZERO": "1", "WINMAC_METAL_TEX_MIP_DROP": nil
+                    ], clearLowRamExtras: true) } label: {
+                        Label("Air / 16 GB Smooth", systemImage: "leaf.fill")
+                    }.buttonStyle(QuickChip()).disabled(s.running)
+                        .help("720p, MetalFX temporal, no rays, 16 GB memory preset, Retina off and lighter streets")
+
+                    Button { applyTune("1080p Smooth", [
+                        "WINMAC_OUTPUT": "1920x1080", "RAYS": "0", "WINMAC_UPSCALER_MODE": nil,
+                        "WINMAC_FIDELITYFX_METALFX": "temporal", "WINMAC_NO_YIELD_TO_ZERO": "1",
+                        "WINMAC_METAL_TEX_MIP_DROP": nil
+                    ], clearLowRamExtras: true) } label: {
+                        Label("1080p Smooth", systemImage: "gauge.with.dots.needle.67percent")
+                    }.buttonStyle(QuickChip()).disabled(s.running)
+                        .help("1080p Balanced (58%), MetalFX temporal and no rays")
+
+                    Button { applyTune("1080p Hardware Rays", [
+                        "WINMAC_OUTPUT": "1920x1080", "RAYS": "1", "WINMAC_UPSCALER_MODE": nil,
+                        "WINMAC_NO_YIELD_TO_ZERO": "1", "WINMAC_METAL_TEX_MIP_DROP": nil
+                    ], clearLowRamExtras: true) } label: {
+                        Label("1080p Hardware Rays", systemImage: "sun.max.fill")
+                    }.buttonStyle(QuickChip()).disabled(s.running)
+                        .help("1080p Balanced (58%) with Metal hardware ray tracing")
+
+                    if changedCount(in: tab) > 0 && search.isEmpty {
+                        Button { resetSection(tab) } label: {
+                            Label("Reset \(tab.rawValue)", systemImage: "arrow.uturn.backward")
+                        }.buttonStyle(QuickChip()).disabled(s.running)
+                    }
+                }
+            }
+            if let tuneNote {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(mint)
+                    Text(tuneNote).font(.callout).foregroundStyle(mint)
+                    Spacer()
+                    if let prev = tuneUndo {
+                        Button("Undo") {
+                            s.settings = prev
+                            tuneUndo = nil
+                            self.tuneNote = nil
+                        }.disabled(s.running)
+                    }
+                    Button("OK") { self.tuneNote = nil; tuneUndo = nil }.buttonStyle(.link)
+                }
+            }
+        }
+    }
+
+    private var sectionBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(SettingsTab.allCases) { section in
+                    let count = changedCount(in: section)
+                    Button { tab = section } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: icon(for: section))
+                            Text(section.rawValue)
+                            if count > 0 {
+                                Text("\(count)")
+                                    .font(.caption2.weight(.bold)).monospacedDigit()
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(tab == section ? onMint.opacity(0.2) : mint.opacity(0.18), in: Capsule())
+                            }
+                        }
+                    }.buttonStyle(QuickChip(active: tab == section))
+                }
+            }
+        }
+    }
+
+    private static let lowRamExtraKeys = [
+        "WINMAC_PREBUILT", "WINMAC_METAL_GOVERNOR_GB", "WINMAC_METAL_ASYNC_REAP", "WINMAC_METAL_EVICT_IDLE_WRAPS",
+        "WINMAC_METAL_ALIAS_LAZY", "WINMAC_METAL_TEX_HEAP_CACHE", "WINMAC_METAL_BUF_HEAP_MB", "WINMAC_NATIVE_ATOMICS",
+        "WINMAC_STREAM_BUDGET", "WINMAC_MAPDATA_BUDGET", "WINMAC_AMBIENT",
+        "WINMAC_METALFX_FG", "WINMAC_LOW_LATENCY", "WINMAC_STEER_RAMP", "WINMAC_DEPTH_OF_FIELD", "WINMAC_HEAT_HAZE",
+        "WINMAC_DSTORAGE_MEMCACHE_MB", "WINMAC_KEPT_MIPS_MB", "WINMAC_ELASTIC_CUT_MB",
+    ]
+
+    private func applyTune(_ name: String, _ changes: [String: String?], enableLog: Bool = false, clearLowRamExtras: Bool = false) {
+        tuneUndo = s.settings
+        if clearLowRamExtras {
+            for key in Self.lowRamExtraKeys { s.settings.choose(key, nil) }
+        }
+        for (key, value) in changes {
+            s.settings.choose(key, value)
+        }
+        if MacHardware.ramGB <= 16 && changes["WINMAC_SET"] == nil {
+            s.settings.choose("WINMAC_SET", "16gb")
+        }
+        if enableLog { s.settings.keepLog = true }
+        tuneNote = enableLog
+            ? "Applied “\(name)” and turned on session logging (bench-logs) for memory analysis."
+            : "Applied “\(name)”."
+    }
+
+    private func resetSection(_ section: SettingsTab) {
+        tuneUndo = s.settings
+        for option in section.options {
+            s.settings.choose(option.id, nil)
+        }
+        tuneNote = "Reset \(section.rawValue) back to defaults."
     }
 
     @ViewBuilder private var extras: some View {
@@ -92,6 +316,7 @@ struct OptionRow: View {
     @ObservedObject var s: Session
     let option: Option
     var selected = false
+    var sectionBadge: String? = nil
     var select: (() -> Void)?
 
     private var hint: String {
@@ -105,9 +330,18 @@ struct OptionRow: View {
 
     var body: some View {
         let active = s.settings.active.contains { $0.id == option.id }
+        let modified = s.settings.values[option.id] != nil
         HStack(spacing: 10) {
+            if select != nil {
+                Capsule()
+                    .fill(modified ? mint : Color.clear)
+                    .frame(width: 3, height: 24)
+            }
             VStack(alignment: .leading, spacing: 3) {
-                Text(option.name).fontWeight(.medium)
+                HStack(spacing: 7) {
+                    Text(option.name).fontWeight(.medium)
+                    if let sectionBadge { Tag(sectionBadge) }
+                }
                 // With an explanation beside the list one line is enough. Controls has none, so it shows the whole hint.
                 if select == nil {
                     let text = hint.isEmpty ? Catalogue.app[option.id]?.summary ?? "" : hint
@@ -117,14 +351,14 @@ struct OptionRow: View {
                 }
             }
             Spacer(minLength: 12)
-            if s.settings.values[option.id] != nil {
+            if modified {
                 Button { set(nil) } label: { Image(systemName: "arrow.uturn.backward") }
                     .buttonStyle(.borderless).help("Back to the default")
                     .accessibilityLabel("Set \(option.name) back to its default")
             }
             OptionPicker(s: s, option: option) { select?() }.frame(width: 230, alignment: .trailing).disabled(!active)
         }
-        .padding(.horizontal, 16).padding(.vertical, 10).frame(minHeight: 50)
+        .padding(.horizontal, 16).padding(.vertical, 10).frame(minHeight: 52)
         .background(selected ? mint.opacity(0.13) : .clear)
         .contentShape(Rectangle())
         .onTapGesture { select?() }

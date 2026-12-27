@@ -11,8 +11,8 @@ struct SwitchesPage: View {
     @State private var selection: String?
     @AppStorage("switchInspector") private var inspector = true
 
-    /// Set from the game's path and the runtime choice, never by hand.
-    private static let automatic: Set<String> = ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE"]
+    /// Set from the game's path, mods folder and the runtime choice, never by hand.
+    private static let automatic: Set<String> = ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE", "WINMAC_MODS", "WINMAC_MODS_DIR"]
 
     private func isSet(_ key: String) -> Bool { s.settings.chosen(key) != nil }
 
