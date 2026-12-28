@@ -53,6 +53,8 @@ pub enum Target {
     /// Options for the native Apple GameController route.
     DualSense(Feedback),
     TestSpeaker,
+    /// Menu-only action: triggers the console suspend-save lifecycle and exits cleanly.
+    SaveAndExit,
 }
 
 /// Which physical thumbstick a response curve setting applies to.
@@ -696,6 +698,17 @@ pub(super) static TEST_SPEAKER: Setting = Setting {
     label: "Test speaker",
     about: "Enable Controller speaker and USB playback. Leave the pad jack empty. Press Cross or Enter for two notes even with Police scanner off.",
     target: Target::TestSpeaker,
+    choices: &[],
+    when: When::Now,
+};
+
+// Menu only. Triggers console constrain + suspend routines (so the title flushes saves) and exits cleanly.
+pub(super) static SAVE_AND_EXIT: Setting = Setting {
+    key: "",
+    page: Page::Picture,
+    label: "Save & Exit game",
+    about: "Runs the console suspend-save routine so the game flushes progress and exits cleanly. Press Enter or A twice to confirm.",
+    target: Target::SaveAndExit,
     choices: &[],
     when: When::Now,
 };

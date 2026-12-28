@@ -212,10 +212,15 @@ impl Store {
         // Denied to every other writer first: two processes appending to one
         // file would each overwrite what the other's index names.
         let data_file = open_writer(&data_path)?;
+        winmac_gpu::file_pages::streamed(&data_file);
         let mut index_file = open_writer(&index_path)?;
         let data_len = data_file.metadata()?.len();
         let readers = (0..READERS)
-            .map(|_| OpenOptions::new().read(true).open(&data_path))
+            .map(|_| {
+                let file = OpenOptions::new().read(true).open(&data_path)?;
+                winmac_gpu::file_pages::streamed(&file);
+                Ok(file)
+            })
             .collect::<io::Result<Vec<_>>>()?;
 
         let shards: [RwLock<HashMap<[u8; 32], Entry>>; SHARDS] =
@@ -804,6 +809,19 @@ fn parse_cap(var: &str) -> u64 {
 }
 
 fn store_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("WINMAC_DSTORAGE_STORE_DIR") {
+        let trimmed = dir.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if std::fs::create_dir_all(&path).is_ok() {
+                return Some(path);
+            }
+            tracing::warn!(
+                dir = %path.display(),
+                "WINMAC_DSTORAGE_STORE_DIR: could not create folder; falling back to default cache folder"
+            );
+        }
+    }
     winmac_core::Config::load()
         .ok()?
         .cache_subdir("dstorage-store")

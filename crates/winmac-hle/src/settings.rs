@@ -58,6 +58,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match (pick, self.def.target) {
             (_, Target::TestSpeaker) => "Play chime".to_owned(),
+            (_, Target::SaveAndExit) => "Save & quit".to_owned(),
             (Some(i), _) => self.def.choices[i].text.to_owned(),
             (None, Target::DualSense(control)) => {
                 let value = f64::from(control.launch_value());
@@ -78,7 +79,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
     use options::Control as C;
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let raw = match def.target {
-        Target::DualSense(_) | Target::TestSpeaker | Target::StickSensitivity(_) | Target::StickCurve(_) => return None,
+        Target::DualSense(_) | Target::TestSpeaker | Target::SaveAndExit | Target::StickSensitivity(_) | Target::StickCurve(_) => return None,
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
@@ -182,7 +183,7 @@ fn ours(target: Target, value: Option<f64>) {
     use winmac_gpu::live::{self, Live};
     let number = value.map(|v| v as u32);
     match target {
-        Target::TestSpeaker => {}
+        Target::TestSpeaker | Target::SaveAndExit => {}
         Target::Upscaler => UPSCALER.store(number.unwrap_or(AS_ENVIRONMENT), Ordering::Relaxed),
         Target::FrameGeneration => live::ask(Live::FrameGeneration, number),
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
@@ -371,7 +372,7 @@ fn ours_status(target: Target) -> String {
         Target::DualSense(Pad::Touchpad) if !Observer::Map.ready() => {
             "Map navigation is off for this launch. Click and swipes still work.".to_owned()
         }
-        Target::DualSense(_) => String::new(),
+        Target::DualSense(_) | Target::SaveAndExit => String::new(),
         Target::FrameCounter => String::new(),
     }
 }
@@ -507,6 +508,7 @@ pub fn load(path: PathBuf, drawn: bool) {
             format!("{} of {} options set: {}", set.len(), opts.len(), set.join(", "))
         }
     );
+    opts.push(Opt { def: &options::SAVE_AND_EXIT, wanted: None });
     opts.push(Opt { def: &options::TEST_SPEAKER, wanted: None });
     *state() = Some(State { path, file, opts, menu: menu::Menu::default(), drawn });
 }

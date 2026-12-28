@@ -52,6 +52,12 @@ case "$bridge_arch" in
         exit 2
         ;;
 esac
+arm64_opt="-O3"
+if [ "$(uname -m)" = arm64 ] && /usr/bin/clang -arch arm64 -mcpu=native -O3 -x c -c /dev/null -o /dev/null 2>/dev/null; then
+    arm64_opt="-O3 -mcpu=native"
+fi
+bridge_opt="-O3"
+[ "$clang_arch" = arm64 ] && bridge_opt="$arm64_opt"
 mkdir -p "$out/$unix_dir" "$out/$win_dir" "$out/arm64-unix"
 # The opt-in volume guard is a separate program. Never leave an old guard
 # beside a new bridge if this SDK cannot build it.
@@ -3035,9 +3041,130 @@ struct wrap_args { u64 va, len, ok, handle, gpu; };
 enum { WRAP_RETRIES = 2 };
 // WINMAC_METAL_CPU_TIMES=1: where a wrap's time goes (lifting the Mach protections, creating the buffer, making it resident).
 static _Atomic u64 wrap_split_ns[3];
+static int mincore_probe(u64 va, u64 len, u64 *out_res_bytes, u64 *out_slice_mask)
+{
+    if (!va || !len) {
+        *out_res_bytes = 0;
+        *out_slice_mask = 0;
+        return 0;
+    }
+    long pg_l = sysconf(_SC_PAGESIZE);
+    size_t pg = pg_l > 0 ? (size_t)pg_l : 4096u;
+    u64 start = va & ~(u64)(pg - 1u);
+    u64 end = va + len;
+    if (end < va) return 0;
+    end = (end + (u64)(pg - 1u)) & ~(u64)(pg - 1u);
+    if (end < start) return 0;
+    u64 res_bytes = 0, slice_mask = 0;
+    char vec[4096];
+    for (u64 cur = start; cur < end; ) {
+        u64 rem_pages = (end - cur) / (u64)pg;
+        size_t chunk_pages = rem_pages > 4096u ? 4096u : (size_t)rem_pages;
+        size_t chunk_bytes = chunk_pages * pg;
+        if (mincore((void *)(uintptr_t)cur, chunk_bytes, vec) != 0) return 0;
+        for (size_t i = 0; i < chunk_pages; i++) {
+            if (vec[i] & MINCORE_INCORE) {
+                u64 pva = cur + (u64)i * (u64)pg;
+                u64 ov_lo = pva > va ? pva : va;
+                u64 ov_hi = (pva + (u64)pg) < (va + len) ? (pva + (u64)pg) : (va + len);
+                if (ov_hi > ov_lo) {
+                    res_bytes += (ov_hi - ov_lo);
+                    u64 slice = (ov_lo - va) >> 24;
+                    if (slice < 64) slice_mask |= (1ull << slice);
+                }
+            }
+        }
+        cur += (u64)chunk_bytes;
+    }
+    *out_res_bytes = res_bytes;
+    *out_slice_mask = slice_mask;
+    return 1;
+}
+// WINMAC_FILE_CACHE_LEAN (crates/winmac-gpu/src/file_pages.rs): adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+enum : u64 { FILE_PAST = 1, FILE_DROP = 2, FILE_COUNT = 4, FILE_KEEP = 8 };
+static int file_pages(int fd, u64 len, u64 what, u64 *before, u64 *after)
+{
+    int good = !(what & FILE_PAST) || fcntl(fd, F_NOCACHE, 1) == 0;
+    if (!(what & (FILE_DROP | FILE_COUNT))) return good;
+    enum : u64 { PART = 256ull << 20 };
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static void *window;
+    pthread_mutex_lock(&lock);
+    if (!window) {
+        void *w = mmap(NULL, PART, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (w != MAP_FAILED) window = w;
+    }
+    for (u64 at = 0; at < len; at += PART) {
+        u64 n = len - at < PART ? len - at : PART, there = 0, slices = 0;
+        if (!window || mmap(window, n, PROT_READ, MAP_SHARED | MAP_FIXED, fd, (off_t)at) == MAP_FAILED) { good = 0; break; }
+        if ((what & FILE_COUNT) && mincore_probe((u64)(uintptr_t)window, n, &there, &slices)) *before += there;
+        if (!(what & FILE_DROP)) continue;
+        if (msync(window, n, MS_ASYNC | MS_INVALIDATE) != 0) good = 0;
+        if ((what & FILE_COUNT) && mincore_probe((u64)(uintptr_t)window, n, &there, &slices)) *after += there;
+    }
+    if (window) mmap(window, PART, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    pthread_mutex_unlock(&lock);
+    return good;
+}
+static struct { int fd, counted; dev_t dev; ino_t ino; u64 len; } kept_files[512];
+static int kept_files_n;
+static pthread_mutex_t kept_files_lock = PTHREAD_MUTEX_INITIALIZER;
+static int file_take(int fd, u64 what, u64 *before, u64 *after)
+{
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (fd >= 0) close(fd);
+        return 0;
+    }
+    int good = file_pages(fd, (u64)st.st_size, what, before, after), known = !(what & FILE_KEEP);
+    pthread_mutex_lock(&kept_files_lock);
+    for (int i = 0; i < kept_files_n && !known; i++) known = kept_files[i].dev == st.st_dev && kept_files[i].ino == st.st_ino;
+    if (known || kept_files_n == (int)(sizeof kept_files / sizeof *kept_files)) close(fd);
+    else {
+        kept_files[kept_files_n].fd = fd;
+        kept_files[kept_files_n].counted = what == FILE_KEEP;
+        kept_files[kept_files_n].dev = st.st_dev;
+        kept_files[kept_files_n].ino = st.st_ino;
+        kept_files[kept_files_n++].len = (u64)st.st_size;
+    }
+    pthread_mutex_unlock(&kept_files_lock);
+    return good;
+}
+static u64 file_cache_bytes(void)
+{
+    unsigned pages = 0;
+    size_t size = sizeof pages;
+    return sysctlbyname("vm.page_pageable_external_count", &pages, &size, NULL, 0) == 0 ? (u64)pages * vm_kernel_page_size : 0;
+}
+
 static NTSTATUS wrap(void *p)
 {
     struct wrap_args *a = p;
+    // 8: `file_take` of the descriptor `va`; 9: `file_pages` of every file kept including read-only pipeline archives.
+    if (a->ok == 8 || a->ok == 9) {
+        enum : u64 { FILE_CALL_DONE = 0x52454d4150ull };
+        u64 what = a->handle, before = 0, after = 0, files = 1, all = file_cache_bytes();
+        int good = 1;
+        if (a->ok == 8) good = file_take((int)a->va, what, &before, &after);
+        else {
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                u64 none = 0;
+                for (NSString *path in archive_ro_paths) file_take(open(path.UTF8String, O_RDONLY | O_CLOEXEC), FILE_KEEP, &none, &none);
+            });
+            pthread_mutex_lock(&kept_files_lock);
+            files = (u64)kept_files_n;
+            pthread_mutex_unlock(&kept_files_lock);
+            for (u64 i = 0; i < files; i++)
+                good &= file_pages(kept_files[i].fd, kept_files[i].len, kept_files[i].counted ? what : what & ~(u64)FILE_COUNT, &before, &after);
+        }
+        a->va = files;
+        a->handle = what & FILE_COUNT ? before : all;
+        a->len = what & FILE_COUNT ? after : file_cache_bytes();
+        a->ok = (u64)good;
+        a->gpu = FILE_CALL_DONE;
+        return 0;
+    }
     int deferred = a->ok == 2;
     a->ok = 0;
     const int split_on = ct_on();
@@ -9212,7 +9339,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     release_batch,
 };
 OBJC
-/usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
+/usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" $bridge_opt -g -fobjc-arc -fvisibility=hidden \
     -iquote "$(dirname "$0")/../metal/frame-replay" \
     -iquote "$(dirname "$0")/../metal/bridge" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so_tmp" \
@@ -9223,7 +9350,7 @@ nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_uni
 mv -f "$so_tmp" "$so"
 
 if [ "$clang_arch" = x86_64 ]; then
-    /usr/bin/clang -include "$out/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+    /usr/bin/clang -include "$out/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 $arm64_opt -g -fobjc-arc -fvisibility=hidden \
         -iquote "$(dirname "$0")/../metal/frame-replay" \
         -iquote "$(dirname "$0")/../metal/bridge" \
         -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.dylib -o "$dylib" \

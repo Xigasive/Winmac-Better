@@ -14,8 +14,8 @@ struct SwitchesPage: View {
     @AppStorage("switchInspector") private var inspector = true
 
     private static let managed = PadOptions.keys.union(allOptions.map(\.id))
-    /// Set from the game's path, mods folder and the runtime choice, never by hand.
-    private static let automatic: Set<String> = ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE", "WINMAC_MODS", "WINMAC_MODS_DIR"]
+    /// Set from the game's path, mods folder, cache location and runtime choice, never by hand.
+    private static let automatic: Set<String> = ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE", "WINMAC_MODS", "WINMAC_MODS_DIR", "WINMAC_DSTORAGE_STORE_DIR"]
 
     private func isSet(_ key: String) -> Bool { s.settings.chosen(key) != nil }
 
@@ -101,9 +101,12 @@ struct SwitchesPage: View {
                         ForEach(items) { info in
                             SwitchRow(s: s, info: info, f10: f10[info.key], wide: wide).tag(info.key)
                         }
-                    }.listStyle(.inset(alternatesRowBackgrounds: true))
+                    }
+                    .listStyle(.inset(alternatesRowBackgrounds: false))
+                    .scrollContentBackground(.hidden)
                 }
             }
+            .background(steamBackdrop)
         }
     }
 

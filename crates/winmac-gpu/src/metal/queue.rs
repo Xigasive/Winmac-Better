@@ -207,10 +207,11 @@ static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
-/// Metal command-buffer serial recorded at the most recently encoded present,
-/// used by `WINMAC_LOW_LATENCY` to cap GPU frame backlog without blocking the
-/// current frame's submission.
+/// Metal command-buffer serials recorded at the two most recently encoded
+/// presents, used by `WINMAC_LOW_LATENCY` to cap GPU frame backlog without
+/// blocking the current frame's submission.
 static LAST_PRESENT_SERIAL: AtomicU64 = AtomicU64::new(0);
+static PREV_PRESENT_SERIAL: AtomicU64 = AtomicU64::new(0);
 static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
 /// Held from taking finished work off `owed` until it is paid, so serials are paid in order whichever thread
 /// pays. Only the completion thread may block on it: a title thread or the submit thread that did could close a
@@ -263,7 +264,10 @@ fn note_present_on_submit(frame: u64) {
     }
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
     if last != 0 {
-        LAST_PRESENT_SERIAL.store(last, Ordering::Release);
+        let prev = LAST_PRESENT_SERIAL.swap(last, Ordering::AcqRel);
+        if prev != 0 {
+            PREV_PRESENT_SERIAL.store(prev, Ordering::Release);
+        }
     }
     let t = stats_timing_on().then(std::time::Instant::now);
     super::memory::reap(frame, last);
@@ -320,7 +324,11 @@ pub(crate) fn present(
         if let Some(t) = wait_start {
             PRESENT_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        let prev = LAST_PRESENT_SERIAL.load(Ordering::Acquire);
+        let prev = if low_latency_mode() == 3 {
+            PREV_PRESENT_SERIAL.load(Ordering::Acquire)
+        } else {
+            LAST_PRESENT_SERIAL.load(Ordering::Acquire)
+        };
         *pending += 1;
         prev
     };
@@ -414,13 +422,14 @@ fn parse_low_latency(value: Option<&str>) -> u8 {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true") => 1,
         Some("2" | "ultra") => 2,
+        Some("balanced" | "auto" | "2f") => 3,
         _ => 0,
     }
 }
 
-/// `WINMAC_LOW_LATENCY` (0 off, 1 = max 1 GPU frame in flight / Reflex-style
-/// pacing, 2 = ultra / wait for the current frame). Caps GPU command-queue
-/// backlog at present so input is sampled just before the next frame begins.
+/// `WINMAC_LOW_LATENCY` (0 off, `balanced` = max 2 GPU frames in flight so
+/// CPU submit and GPU execution overlap without deep queue lag, 1 = max 1 GPU
+/// frame in flight, 2 = ultra / wait for current frame).
 fn low_latency_mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -429,6 +438,8 @@ fn low_latency_mode() -> u8 {
             tracing::info!("WINMAC_LOW_LATENCY=1: capping GPU frame queue to 1 in-flight frame at present");
         } else if mode == 2 {
             tracing::info!("WINMAC_LOW_LATENCY=2: ultra low-latency pacing (waiting for current frame at present)");
+        } else if mode == 3 {
+            tracing::info!("WINMAC_LOW_LATENCY=balanced: capping GPU frame queue to 2 in-flight frames for full CPU/GPU overlap");
         }
         mode
     })
@@ -439,7 +450,7 @@ fn wait_low_latency(m: &super::Metal, prev_serial: u64, mode: u8) {
     if m.errors() > 0 {
         return;
     }
-    let target = if mode >= 2 {
+    let target = if mode == 2 {
         flush_submits();
         LAST_PRESENT_SERIAL.load(Ordering::Acquire)
     } else {
@@ -1471,6 +1482,8 @@ mod tests {
         assert_eq!(parse_low_latency(Some(" true ")), 1);
         assert_eq!(parse_low_latency(Some("2")), 2);
         assert_eq!(parse_low_latency(Some("ultra")), 2);
+        assert_eq!(parse_low_latency(Some("balanced")), 3);
+        assert_eq!(parse_low_latency(Some("2f")), 3);
     }
 
     /// A thread that took serial 10 and has not paid it yet: nobody pays a later one before it.

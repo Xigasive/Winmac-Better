@@ -9,8 +9,9 @@ struct WinMacApp: App {
         Window("WinMac-Better", id: "main") {
             Launcher(s: session, updater: updater)
                 .onAppear { if !session.profile.isolated { updater.check() } }
-                .frame(minWidth: 1000, minHeight: 640)
+                .frame(minWidth: 1020, minHeight: 660)
                 .tint(mint)
+                .preferredColorScheme(.dark)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     session.forceResetIfDead()
                     session.readF10()
@@ -35,29 +36,35 @@ enum Page: String, CaseIterable, Identifiable {
     case play = "Play", settings = "Settings", controls = "Controls", mods = "Mods", configs = "Configs", benchmarks = "Benchmarks"
     case setup = "Setup", switches = "All switches", log = "Log", help = "Help"
     var id: String { rawValue }
-    static let main: [Page] = [.play, .settings, .controls, .mods, .configs, .benchmarks]
-    static let tools: [Page] = [.setup, .switches, .log, .help]
+    static let library: [Page] = [.play, .mods, .benchmarks]
+    static let configure: [Page] = [.settings, .controls, .configs]
+    static let system: [Page] = [.setup, .switches, .log, .help]
     var icon: String {
         switch self {
-        case .play: "play.fill"
+        case .play: "play.circle.fill"
         case .settings: "slider.horizontal.3"
-        case .controls: "gamecontroller"
-        case .mods: "puzzlepiece.extension"
-        case .configs: "square.grid.2x2"
+        case .controls: "gamecontroller.fill"
+        case .mods: "puzzlepiece.extension.fill"
+        case .configs: "square.grid.2x2.fill"
         case .benchmarks: "gauge.with.dots.needle.50percent"
-        case .setup: "arrow.down.circle"
+        case .setup: "arrow.down.circle.fill"
         case .switches: "switch.2"
-        case .log: "text.alignleft"
-        case .help: "questionmark.circle"
+        case .log: "terminal.fill"
+        case .help: "questionmark.circle.fill"
         }
     }
     var subtitle: String {
         switch self {
-        case .settings: "Quick tune presets, live search and fine controls. Saved automatically."
-        case .mods: "Manage your .dll and .asi plugins from one folder."
-        case .configs: "Settings that players share"
-        case .switches: "For testing and fine tuning. Most players only need Settings."
-        default: ""
+        case .play: "Launch, monitor readiness and pick a performance goal."
+        case .settings: "Presets, storage cache, display and performance tuning. Saved automatically."
+        case .controls: "Keyboard, mouse and DualSense controller bindings."
+        case .mods: "Manage .dll and .asi plugins from a single folder."
+        case .configs: "Save, compare and apply shared player setups."
+        case .benchmarks: "Measure frame rate, hitching and memory over time."
+        case .setup: "Install or update the engine, game files and optional components."
+        case .switches: "Advanced low-level launch switches for fine tuning."
+        case .log: "Live session output and crash diagnostics."
+        case .help: "Guides, shortcuts and troubleshooting."
         }
     }
 }
@@ -109,31 +116,52 @@ struct Launcher: View {
 
     private var sidebar: some View {
         List(selection: $page) {
-            Section { ForEach(Page.main, id: \.self) { item($0) } }
-            Section("This Mac") { ForEach(Page.tools, id: \.self) { item($0) } }
-            Section("WinMac-Better") {
-                link("Community", "person.2", "https://fluxer.gg/z1ZmC3sG")
+            Section("Library") { ForEach(Page.library, id: \.self) { item($0) } }
+            Section("Configure") { ForEach(Page.configure, id: \.self) { item($0) } }
+            Section("System") {
+                ForEach(Page.system, id: \.self) { item($0) }
+                link("Community", "person.2.fill", "https://fluxer.gg/z1ZmC3sG")
             }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
+        .background(steamSidebar)
         .safeAreaInset(edge: .top, spacing: 0) { brandHeader }
-        .safeAreaInset(edge: .bottom) { mac }
+        .safeAreaInset(edge: .bottom, spacing: 0) { mac }
     }
 
     private var brandHeader: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "mountain.2.fill").foregroundStyle(mint)
-            Text("WinMac-Better").font(.headline.weight(.bold))
-            Spacer()
+        HStack(spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(LinearGradient(colors: [steamBlue, Color(red: 0.08, green: 0.38, blue: 0.72)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 34, height: 34)
+                    .shadow(color: steamBlue.opacity(0.35), radius: 7, x: 0, y: 2)
+                Image(systemName: "gamecontroller.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("WinMac-Better").font(.headline.weight(.bold)).foregroundStyle(.white).lineLimit(1)
+                }
+                if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+                    Text("v\(version) · ARM64 Metal").font(.caption2.weight(.medium)).foregroundStyle(mint.opacity(0.85))
+                }
+            }
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 6)
+        .padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 10)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1).padding(.horizontal, 12)
+        }
     }
 
     private func item(_ page: Page) -> some View {
         Label(page.rawValue, systemImage: page.icon)
             .badge(page == .setup && s.needsSetup ? Text("!")
                    : page == .mods && s.settings.modsEnabled ? Text("On")
-                   : page == .log && s.running ? Text(s.settingUp ? "Setup" : s.benchmarking ? "Benchmark" : "Playing") : nil)
+                   : page == .log && s.running ? Text(s.settingUp ? "Setup" : s.benchmarking ? "Bench" : "Live") : nil)
             .tag(page as Page?)
     }
 
@@ -142,22 +170,27 @@ struct Launcher: View {
     }
 
     private var mac: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let dotColor: Color = s.running ? steamBlue : s.needsSetup ? warning : steamGreenTop
+        let statusLabel = s.running ? "Running" : s.needsSetup ? "Setup Needed" : "Ready"
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Text("WinMac-Better").font(.caption.weight(.bold)).foregroundStyle(mint)
+                Circle().fill(dotColor).frame(width: 8, height: 8)
+                    .shadow(color: dotColor.opacity(0.75), radius: 4)
+                Text(statusLabel).font(.caption.weight(.bold)).foregroundStyle(dotColor)
                 Spacer()
-                if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
-                    Text("v" + version).font(.caption2).foregroundStyle(.secondary)
-                }
+                Text("\(MacHardware.ramGB) GB").font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(mint)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(mint.opacity(0.14), in: Capsule())
             }
-            Text("\(MacHardware.chipName.isEmpty ? "This Mac" : MacHardware.chipName), \(MacHardware.ramGB) GB").font(.callout.weight(.semibold))
-            Text(MacHardware.kind.isEmpty ? "macOS \(MacHardware.macOS)" : "\(MacHardware.kind), macOS \(MacHardware.macOS)")
-            Text(s.status)
+            Text(MacHardware.chipName.isEmpty ? "Apple Silicon Mac" : MacHardware.chipName)
+                .font(.callout.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+            Text(MacHardware.kind.isEmpty ? "macOS \(MacHardware.macOS)" : "\(MacHardware.kind) · macOS \(MacHardware.macOS)")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
-        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.separator.opacity(0.6)))
+        .background(steamSurface.opacity(0.84), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(Color.white.opacity(0.10)))
         .padding(10)
     }
 

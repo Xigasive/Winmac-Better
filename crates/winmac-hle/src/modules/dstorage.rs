@@ -142,6 +142,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    // mac: `WINMAC_FILE_CACHE_LEAN`: keep one-time streamed reads out of macOS's file cache.
+    winmac_gpu::file_pages::streamed(&file);
     let cache_id = if super::dscache::any_on() || super::dsstore::on() {
         super::dscache::FileId::from_file(&name, &file)
     } else {

@@ -28,6 +28,8 @@ final class Session: ObservableObject {
     @Published var output = ""
     @Published var error: String?
     @Published var log: URL?
+    @Published private(set) var sessionHistory: [SessionReport] = []
+    private var recordedLog: URL?
     private var task: Process?
     private var temporary = false
     private var timer: Timer?
@@ -45,6 +47,43 @@ final class Session: ObservableObject {
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
         readF10()
+        loadSessionHistory()
+    }
+
+    var latestReport: SessionReport? { sessionHistory.last }
+    var previousReport: SessionReport? { sessionHistory.count >= 2 ? sessionHistory[sessionHistory.count - 2] : nil }
+
+    func loadSessionHistory() {
+        let dir = logs
+        let loaded = SessionHistory.load(in: dir)
+        if !loaded.isEmpty {
+            sessionHistory = loaded
+        } else if settings.trackSessionFps {
+            scanPastLogs()
+        }
+    }
+
+    func scanPastLogs() {
+        let dir = logs
+        Task.detached(priority: .utility) {
+            let scanned = SessionHistory.scanLogs(in: dir, limit: 8)
+            await MainActor.run {
+                self.sessionHistory = scanned
+            }
+        }
+    }
+
+    private func recordSessionReportIfEnabled(from file: URL?) {
+        guard settings.trackSessionFps, let file, file != recordedLog else { return }
+        recordedLog = file
+        let dir = logs
+        Task.detached(priority: .utility) {
+            guard let report = SessionReport.parse(file: file) else { return }
+            let updated = SessionHistory.record(report, in: dir)
+            await MainActor.run {
+                self.sessionHistory = updated
+            }
+        }
     }
 
     // MARK: Choices made in the game
@@ -194,8 +233,11 @@ final class Session: ObservableObject {
 
     func choose(_ kind: String) {
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = kind == "folder" || kind == "mods"
+        panel.canChooseDirectories = kind == "folder" || kind == "mods" || kind == "dstorage"
         panel.canChooseFiles = !panel.canChooseDirectories
+        if kind == "dstorage" {
+            panel.canCreateDirectories = true
+        }
         if kind == "loader" {
             panel.allowedContentTypes = [.applicationBundle, .zip]
             panel.treatsFilePackagesAsDirectories = false
@@ -206,6 +248,9 @@ final class Session: ObservableObject {
         if kind == "mods" {
             panel.prompt = "Use Mods Folder"
             panel.message = "Choose the folder containing your .dll and .asi mod plugins."
+        } else if kind == "dstorage" {
+            panel.prompt = "Use Cache Folder"
+            panel.message = "Choose a folder (for example on your Mac's internal SSD) to keep the DirectStorage texture cache."
         }
         guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
         switch kind {
@@ -217,6 +262,12 @@ final class Session: ObservableObject {
         case "mods":
             settings.modsDir = url.path
             settings.modsEnabled = true
+        case "dstorage":
+            settings.dstorageStoreDir = url.path
+            let curMode = settings.chosen("WINMAC_DSTORAGE_STORE")
+            if curMode == nil || curMode == "0" {
+                settings.choose("WINMAC_DSTORAGE_STORE", "bcpack")
+            }
         case "toml": settings.profile = url.path
         default:
             settings.exe = url.path
@@ -247,12 +298,15 @@ final class Session: ObservableObject {
         if let task, task.isRunning { return }
         timer?.invalidate()
         running = false
+        let wasPlay = !settingUp && !benchmarking && !installingEngine
+        let finishedLog = log
         settingUp = false
         benchmarking = false
         installingEngine = false
         self.task = nil
         status = "Stopped"
         readF10()
+        if wasPlay { recordSessionReportIfEnabled(from: finishedLog) }
     }
 
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {
@@ -321,6 +375,7 @@ final class Session: ObservableObject {
                         return
                     }
                     self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
+                    if !setup { self.recordSessionReportIfEnabled(from: file) }
                     if proc.terminationStatus != 0 { self.error = "WinMac stopped. See Log for details.\n\n" + String(self.output.suffix(450)) }
                 }
             }

@@ -466,6 +466,24 @@ impl Metal {
         (a.ok != 0).then_some(Wrapped { handle: a.handle, gpu: a.gpu })
     }
 
+    /// Does `what` (`file_pages.rs`) with the pages macOS keeps of an open file (`Call::Wrap`, `ok == 8`).
+    pub(crate) fn file_pages(&self, fd: i32, what: u64) -> Option<(u64, u64)> {
+        const FILE_CALL_DONE: u64 = 0x5245_4d41_50;
+        let mut a = WrapArgs { va: fd as u64, ok: 8, handle: what, ..Default::default() };
+        // SAFETY: the entry's struct; the descriptor is transferred to the bridge.
+        unsafe { self.bridge.call(Call::Wrap, &mut a) };
+        (a.gpu == FILE_CALL_DONE && a.ok == 1).then_some((a.handle, a.len))
+    }
+
+    /// As [`Metal::file_pages`], for every file the bridge was told to keep and the read-only pipeline archives (`ok == 9`).
+    pub(crate) fn kept_files(&self, what: u64) -> Option<(u64, u64, u64)> {
+        const FILE_CALL_DONE: u64 = 0x5245_4d41_50;
+        let mut a = WrapArgs { ok: 9, handle: what, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Wrap, &mut a) };
+        (a.gpu == FILE_CALL_DONE && a.ok == 1).then_some((a.va, a.handle, a.len))
+    }
+
     /// Makes a buffer of [`Metal::wrap_deferred`] resident, and returns
     /// when it is (the set committed and asked to be resident): work the
     /// GPU already has may reach it at once. One that is resident stays so.

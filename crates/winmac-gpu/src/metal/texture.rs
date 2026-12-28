@@ -844,7 +844,9 @@ pub(crate) fn evict_unused(frame: u64) {
     // What the governor asks to be let go: the bytes past its target (0: at or under it, or off).
     let over = super::governor::over();
     if over > 0 {
-        super::governor::scanned(cands.is_empty());
+        if cands.is_empty() {
+            super::governor::scanned(true);
+        }
         trim_staging_pools(frame);
         crate::list::metal::trim_rect_arenas(frame);
         crate::texback::trim_metal_free(frame);
@@ -890,6 +892,11 @@ pub(crate) fn evict_unused(frame: u64) {
         if for_target[0] > 0 {
             super::governor::add(super::governor::TEXTURES, for_target[0]);
             super::governor::add(super::governor::TEXTURE_BYTES, for_target[1]);
+        }
+        if over > 0 {
+            // Back off when an eviction scan freed less than 16 MiB so the governor
+            // does not burn CPU scanning thousands of wraps every 5 frames for 1 MiB.
+            super::governor::scanned(gone_b < (16 << 20));
         }
         drop(evicted);
     } else if let Some(idle) = idle {

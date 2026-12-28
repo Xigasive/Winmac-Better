@@ -42,6 +42,8 @@ mod shader;
 mod slot_lock;
 #[cfg(windows)]
 mod pager;
+#[cfg(winmac_pgo)]
+mod pgo;
 #[cfg(windows)]
 mod subrender;
 // Where each patch of the title's code takes its table from: the profile, else built in.
@@ -242,6 +244,8 @@ unsafe extern "system" fn mimalloc_thread_done(_: *mut std::ffi::c_void, reason:
 fn main() -> Result<()> {
     #[cfg(all(windows, target_env = "gnu", target_abi = "llvm", feature = "mimalloc"))]
     start_mimalloc();
+    #[cfg(winmac_pgo)]
+    pgo::start();
     winmac_core::logging::init("info");
     struct LogShutdown;
     impl Drop for LogShutdown {

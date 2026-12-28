@@ -26,6 +26,7 @@ enum {
     ARCHIVE_KINDS = 4
 };
 static NSArray<id<MTLBinaryArchive>> *read_archives_by_kind[ARCHIVE_KINDS];
+static NSMutableArray<NSString *> *archive_ro_paths;
 static _Atomic int write_shard_idx[ARCHIVE_KINDS];
 static _Atomic int tail_shard_idx[ARCHIVE_KINDS];
 static dispatch_queue_t archive_save_queue;
@@ -936,6 +937,7 @@ static void init_cache(const char *given, BOOL archive_write)
     prebuild_active_slots = low_mem_m3 ? 4 : PREBUILD_SLOTS;
     u64 tail_cap = archive_tail_max_bytes();
     u64 total_loaded = legacy.count;
+    archive_ro_paths = [NSMutableArray new];
     for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
         if (found_n[kind] > 1) {
             qsort(found_shards[kind], (size_t)found_n[kind], sizeof(struct archive_shard_entry), cmp_shard_idx_asc);
@@ -952,6 +954,7 @@ static void init_cache(const char *given, BOOL archive_write)
             id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
             if (a) {
                 [loaded addObject:a];
+                if (p) [archive_ro_paths addObject:p];
                 atomic_fetch_add(&archive_shards_loaded, 1);
                 total_loaded++;
                 last_valid_idx = sidx;

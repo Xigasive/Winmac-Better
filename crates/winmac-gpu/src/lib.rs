@@ -113,6 +113,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+// mac: keep streamed files and pipeline archives out of macOS's file cache (`WINMAC_FILE_CACHE_LEAN`).
+pub mod file_pages;
 // mac: `WINMAC_MASK_COUNT=1`, log only.
 mod mask_count;
 // mac: `WINMAC_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run

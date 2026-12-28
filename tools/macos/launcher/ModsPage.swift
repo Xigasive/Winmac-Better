@@ -194,34 +194,43 @@ struct ModsPage: View {
 
             Divider()
 
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Mods folder").font(.callout.weight(.semibold))
-                    Text(s.settings.modsDir.isEmpty ? "No folder selected" : s.settings.modsDir)
-                        .font(.callout).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: "folder.fill").foregroundStyle(mint.opacity(0.85))
+                    Text(s.settings.modsDir.isEmpty ? "No mods folder selected" : s.settings.modsDir)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(s.settings.modsDir.isEmpty ? .secondary : .primary)
                         .lineLimit(1).truncationMode(.middle)
                         .help(s.settings.modsDir)
+                    Spacer()
                 }
-                Spacer()
-                if !s.settings.modsDir.isEmpty {
-                    Button {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: s.settings.modsDir))
-                    } label: {
-                        Label("Finder", systemImage: "folder")
-                    }
-                    Button { reload() } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }
-                    Button("Clear") {
-                        s.settings.modsDir = ""
-                        s.settings.modsEnabled = false
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+
+                FlowLayout(spacing: 8, lineSpacing: 8) {
+                    Button(s.settings.modsDir.isEmpty ? "Choose Folder…" : "Change Folder…") {
+                        s.choose("mods")
                         reload()
-                    }.disabled(s.running)
+                    }.buttonStyle(QuickChip(active: true)).disabled(s.running)
+                    if !s.settings.modsDir.isEmpty {
+                        Button {
+                            NSWorkspace.shared.open(URL(fileURLWithPath: s.settings.modsDir))
+                        } label: {
+                            Label("Reveal in Finder", systemImage: "arrow.up.forward.square")
+                        }.buttonStyle(QuickChip())
+                        Button { reload() } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }.buttonStyle(QuickChip())
+                        Button {
+                            s.settings.modsDir = ""
+                            s.settings.modsEnabled = false
+                            reload()
+                        } label: {
+                            Label("Clear", systemImage: "xmark.circle")
+                        }.buttonStyle(QuickChip()).disabled(s.running)
+                    }
                 }
-                Button(s.settings.modsDir.isEmpty ? "Choose folder…" : "Change…") {
-                    s.choose("mods")
-                    reload()
-                }.buttonStyle(Primary()).disabled(s.running)
             }
 
             if s.settings.modsDir.isEmpty, let local = localModsFolder {

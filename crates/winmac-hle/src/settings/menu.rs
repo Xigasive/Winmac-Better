@@ -64,6 +64,8 @@ pub(super) struct Menu {
     repeat: Option<(u32, Instant)>,
     /// A line for the next panel (a refused change).
     note: Option<String>,
+    /// Two-step confirmation for the F10 Save & Exit action.
+    exit_armed: bool,
     /// The Keys page's bindings, read when the menu opens; empty outside the PC layout (the page is a list then).
     binds: Vec<crate::modules::gameinput::KeyBinding>,
     /// Waiting for the key or mouse button to bind to the selected action.
@@ -392,6 +394,7 @@ fn close(s: &mut State) {
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
+    s.menu.exit_armed = false;
     overlay::hide();
 }
 
@@ -466,28 +469,47 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if act & UP != 0 {
+        s.menu.exit_armed = false;
         s.menu.cursor[page] = (at + list.len() - 1) % list.len();
     } else if act & DOWN != 0 {
+        s.menu.exit_armed = false;
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.exit_armed = false;
         let count = s.menu.pages().len();
         s.menu.page = (page + count - 1) % count;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.exit_armed = false;
         s.menu.page = (page + 1) % s.menu.pages().len();
     } else if act & CONFIRM != 0 {
         if inactive(s.opts[o].def.target) {
             return;
         }
-        if s.opts[o].def.target == Target::TestSpeaker {
+        if s.opts[o].def.target == Target::SaveAndExit {
+            if s.menu.exit_armed {
+                close(s);
+                #[cfg(windows)]
+                crate::modules::lifecycle::end_title("F10 Save & Exit", Box::new(|| {}));
+                return;
+            }
+            s.menu.exit_armed = true;
+            s.menu.note = Some("Press Enter / A again to save (suspend) and exit the game.".into());
+        } else if s.opts[o].def.target == Target::TestSpeaker {
+            s.menu.exit_armed = false;
             if winmac_gpu::dualsense::test_speaker() {
                 s.menu.note = Some("Test started. Listen for two rising notes on the controller.".into());
             } else if winmac_gpu::dualsense::speaker_status() == 4 {
                 s.menu.note = Some("Speaker busy. Wait a moment and try again.".into());
             }
         } else {
+            s.menu.exit_armed = false;
             s.menu.edit = Some(index(s.opts[o].wanted));
         }
     } else if act & BACK != 0 {
+        if s.menu.exit_armed {
+            s.menu.exit_armed = false;
+            return;
+        }
         close(s);
         return;
     }
@@ -647,9 +669,13 @@ fn show(s: &State) {
             rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
             continue;
         }
-        let value = match s.menu.edit.filter(|_| selected) {
-            Some(e) => format!("< {} >", opt.text(pick(e))),
-            None => opt.text(opt.wanted),
+        let value = if opt.def.target == Target::SaveAndExit && selected && s.menu.exit_armed {
+            "CONFIRM EXIT?".to_owned()
+        } else {
+            match s.menu.edit.filter(|_| selected) {
+                Some(e) => format!("< {} >", opt.text(pick(e))),
+                None => opt.text(opt.wanted),
+            }
         };
         spans.push(span(value_at(opt.def.page), value, Tone::Value));
         let (w, t) = when_text(when_of(opt.def));

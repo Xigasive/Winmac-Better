@@ -6,12 +6,13 @@ struct SettingsPage: View {
     let open: (Page) -> Void
     /// The option whose explanation shows. The launcher keeps it while another page is open.
     @Binding var selection: String?
-    @State private var tab = SettingsTab.picture
+    @State var tab = SettingsTab.picture
     @State private var search = ""
     @State private var onlyChanged = false
     @State private var tuneNote: String?
     @State private var tuneUndo: Settings?
-    @AppStorage("settingsInspector") private var inspector = true
+    @State private var cacheRefresh = 0
+    @AppStorage("settingsInspector") private var inspector = false
 
     private var allVisibleOptions: [Option] {
         let active = Set(s.settings.active.map(\.id))
@@ -81,6 +82,7 @@ struct SettingsPage: View {
                     Button("Clear search") { search = "" }.buttonStyle(.link)
                 }
             }
+            if search.isEmpty && tab == .speed { dstorageCacheCard }
             if shown.isEmpty {
                 Panel {
                     HStack(spacing: 10) {
@@ -101,124 +103,136 @@ struct SettingsPage: View {
                             selection = option.id; inspector = true
                         }
                     }
-                }.card().clipShape(RoundedRectangle(cornerRadius: 14))
+                }.card().clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
             if search.isEmpty { extras }
         }
     }
 
     private var quickTuneBar: some View {
-        Panel(spacing: 12) {
-            HStack(spacing: 10) {
-                Image(systemName: "wand.and.stars").foregroundStyle(mint)
-                Text("Quick Tune").font(.headline)
-                if totalChanged > 0 { Tag("\(totalChanged) changed", color: mint) }
-                Spacer()
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search settings…", text: $search)
-                        .textFieldStyle(.plain)
-                        .frame(width: 170)
-                    if !search.isEmpty {
-                        Button { search = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }.buttonStyle(.plain)
+        Panel(spacing: 14) {
+            // Top bar: Title + search + filter (responsive so nothing ever collides)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    quickTuneTitle
+                    Spacer(minLength: 10)
+                    searchBox.frame(width: 220)
+                    Toggle("Changed only", isOn: $onlyChanged).toggleStyle(.checkbox).fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    quickTuneTitle
+                    HStack(spacing: 12) {
+                        searchBox
+                        Toggle("Changed only", isOn: $onlyChanged).toggleStyle(.checkbox).fixedSize()
                     }
                 }
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(Color.primary.opacity(0.06), in: Capsule())
-                Toggle("Changed only", isOn: $onlyChanged).toggleStyle(.checkbox).fixedSize()
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    Button {
-                        var switches: [String: String?] = [
-                            "WINMAC_SET": "16gb",
-                            "WINMAC_PREBUILT": "0",
-                            "WINMAC_METAL_GOVERNOR": "1",
-                            "WINMAC_METAL_GOVERNOR_GB": nil,
-                            "WINMAC_METAL_ASYNC_REAP": "0",
-                            "WINMAC_METAL_EVICT_IDLE_WRAPS": "1",
-                            "WINMAC_METAL_ALIAS_LAZY": "1",
-                            "WINMAC_METAL_TEX_HEAP_CACHE": "1",
-                            "WINMAC_METAL_TEX_MIP_DROP": "1",
-                            "WINMAC_METAL_BUF_HEAP_MB": "32",
-                            "WINMAC_METAL_RELEASE_BATCH": "1",
-                            "WINMAC_IDLE_TEXTURE_MEMORY": "60",
-                            "WINMAC_UPLOAD_ASSIST": "1",
-                            "WINMAC_UPLOAD_ASSIST_UNTRIED": "1",
-                            "WINMAC_DSTORAGE_STORE": "bcpack",
-                            "WINMAC_KEPT_MIPS_HEADROOM": "384",
-                            "WINMAC_NATIVE_ATOMICS": "1",
-                            "WINMAC_STREAM_BUDGET": nil,
-                            "WINMAC_MAPDATA_BUDGET": "80",
-                            "WINMAC_DSTORAGE_MEMCACHE_MB": "128",
-                            "WINMAC_KEPT_MIPS_MB": "224",
-                            "WINMAC_ELASTIC_CUT_MB": "512",
-                            "WINMAC_FIDELITYFX_METALFX": "temporal",
-                            "WINMAC_METALFX_FG": "0",
-                            "WINMAC_LOW_LATENCY": "1",
-                            "WINMAC_STEER_RAMP": "0",
-                            "RAYS": "0",
-                            "WINMAC_AMBIENT": "1",
-                            "WINMAC_DEPTH_OF_FIELD": "0",
-                            "WINMAC_HEAT_HAZE": "0",
-                            "WINMAC_OUTPUT": "1280x720",
-                            "WINMAC_UPSCALER_MODE": "50%",
-                            "WINMAC_METAL_RETINA": "0",
-                            "WINMAC_CROWD_DENSITY": "0.2",
-                            "WINMAC_TRAFFIC_DENSITY": "0.2",
-                            "WINMAC_DRAW_SCALE": "0.5",
-                            "WINMAC_NO_YIELD_TO_ZERO": "1",
-                        ]
-                        if Settings.arm64Supported && s.arm64Installed && s.arm64CrossArch {
-                            switches[wineRuntime.id] = "arm64-crossarch"
-                        }
-                        applyTune("16 GB Low-RAM + Low-Lag (v0.1.20 ARM64EC)", switches, enableLog: true)
-                    } label: {
-                        Label("16 GB Low-RAM", systemImage: "memorychip.fill")
-                    }.buttonStyle(QuickChip()).disabled(s.running)
-                        .help("v0.1.20 Native ARM64EC low-RAM + low-lag: batch release, upload assist, bcpack disk cache, idle texture trim, headroom mip cache, FG off, Low-Latency pacing, instant steering, 50% 720p and session logging")
 
-                    Button { applyTune("Air / 16 GB Smooth", [
+            // Balanced 2x2 preset cards: never crowds into 4 narrow columns or clips titles
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                presetCard(
+                    title: "16 GB Low-RAM (M4)",
+                    subtitle: "720p 58% + FG (~48 fps) · 2-frame overlap · Lean SSD cache",
+                    icon: "memorychip.fill",
+                    badge: MacHardware.ramGB <= 16 ? "Recommended" : nil,
+                    accent: steamGreenTop
+                ) {
+                    var switches: [String: String?] = [
+                        "WINMAC_SET": "16gb",
+                        "WINMAC_PREBUILT": "0",
+                        "WINMAC_FILE_CACHE_LEAN": "1",
+                        "WINMAC_METAL_GOVERNOR": "1",
+                        "WINMAC_METAL_GOVERNOR_GB": nil,
+                        "WINMAC_METAL_ASYNC_REAP": "0",
+                        "WINMAC_METAL_EVICT_IDLE_WRAPS": "1",
+                        "WINMAC_METAL_ALIAS_LAZY": "1",
+                        "WINMAC_METAL_TEX_HEAP_CACHE": "1",
+                        "WINMAC_METAL_TEX_MIP_DROP": "1",
+                        "WINMAC_DIRECT_TEXTURES": "0",
+                        "WINMAC_METAL_BUF_HEAP_MB": "64",
+                        "WINMAC_METAL_RELEASE_BATCH": "1",
+                        "WINMAC_IDLE_TEXTURE_MEMORY": "60",
+                        "WINMAC_UPLOAD_ASSIST": "1",
+                        "WINMAC_UPLOAD_ASSIST_UNTRIED": "1",
+                        "WINMAC_DSTORAGE_STORE": "bcpack",
+                        "WINMAC_DSTORAGE_MEMCACHE_MB": "128",
+                        "WINMAC_DSTORAGE_MEMCACHE_ZLIB": "0",
+                        "WINMAC_DSTORAGE_MEMCACHE_ZLIB_MB": nil,
+                        "WINMAC_KEPT_MIPS_HEADROOM": "0",
+                        "WINMAC_NATIVE_ATOMICS": "0",
+                        "WINMAC_STREAM_BUDGET": nil,
+                        "WINMAC_MAPDATA_BUDGET": "120",
+                        "WINMAC_KEPT_MIPS_MB": "320",
+                        "WINMAC_ELASTIC_CUT_MB": "512",
+                        "WINMAC_RELEASE_COPIES": nil,
+                        "WINMAC_FIDELITYFX_METALFX": "temporal",
+                        "WINMAC_METALFX_FG": "1",
+                        "WINMAC_LOW_LATENCY": "balanced",
+                        "WINMAC_STEER_RAMP": "0",
+                        "RAYS": "0",
+                        "WINMAC_AMBIENT": "estimate",
+                        "WINMAC_METAL_AMBIENT_FAST_TRIG": "1",
+                        "WINMAC_DEPTH_OF_FIELD": "0",
+                        "WINMAC_HEAT_HAZE": "0",
+                        "WINMAC_OUTPUT": "1280x720",
+                        "WINMAC_UPSCALER_MODE": nil,
+                        "WINMAC_METAL_RETINA": "0",
+                        "WINMAC_CROWD_DENSITY": "0.2",
+                        "WINMAC_TRAFFIC_DENSITY": "0.2",
+                        "WINMAC_DRAW_SCALE": "0.5",
+                        "WINMAC_NO_YIELD_TO_ZERO": "1",
+                    ]
+                    if Settings.arm64Supported && s.arm64Installed && s.arm64CrossArch {
+                        switches[wineRuntime.id] = "arm64-crossarch"
+                    }
+                    applyTune("16 GB Smooth FG (~48 fps) + M4 Tuned (v0.1.20 ARM64EC)", switches, enableLog: true)
+                }
+
+                presetCard(
+                    title: "Air / 16 GB Smooth",
+                    subtitle: "720p Quality · MetalFX · Lighter streets",
+                    icon: "leaf.fill",
+                    accent: mint
+                ) {
+                    applyTune("Air / 16 GB Smooth", [
                         "WINMAC_OUTPUT": "1280x720", "RAYS": "0", "WINMAC_UPSCALER_MODE": "quality",
                         "WINMAC_FIDELITYFX_METALFX": "temporal", "WINMAC_SET": "16gb", "WINMAC_METAL_RETINA": "0",
                         "WINMAC_CROWD_DENSITY": "0.2", "WINMAC_TRAFFIC_DENSITY": "0.2", "WINMAC_DRAW_SCALE": "0.5",
                         "WINMAC_NO_YIELD_TO_ZERO": "1", "WINMAC_METAL_TEX_MIP_DROP": nil
-                    ], clearLowRamExtras: true) } label: {
-                        Label("Air / 16 GB Smooth", systemImage: "leaf.fill")
-                    }.buttonStyle(QuickChip()).disabled(s.running)
-                        .help("720p, MetalFX temporal, no rays, 16 GB memory preset, Retina off and lighter streets")
+                    ], clearLowRamExtras: true)
+                }
 
-                    Button { applyTune("1080p Smooth", [
+                presetCard(
+                    title: "1080p Smooth",
+                    subtitle: "1080p Balanced (58%) · MetalFX · No rays",
+                    icon: "gauge.with.dots.needle.67percent",
+                    accent: mint
+                ) {
+                    applyTune("1080p Smooth", [
                         "WINMAC_OUTPUT": "1920x1080", "RAYS": "0", "WINMAC_UPSCALER_MODE": nil,
                         "WINMAC_FIDELITYFX_METALFX": "temporal", "WINMAC_NO_YIELD_TO_ZERO": "1",
                         "WINMAC_METAL_TEX_MIP_DROP": nil
-                    ], clearLowRamExtras: true) } label: {
-                        Label("1080p Smooth", systemImage: "gauge.with.dots.needle.67percent")
-                    }.buttonStyle(QuickChip()).disabled(s.running)
-                        .help("1080p Balanced (58%), MetalFX temporal and no rays")
+                    ], clearLowRamExtras: true)
+                }
 
-                    Button { applyTune("1080p Hardware Rays", [
+                presetCard(
+                    title: "1080p Hardware Rays",
+                    subtitle: "1080p Balanced · Metal hardware ray tracing",
+                    icon: "sun.max.fill",
+                    accent: warning
+                ) {
+                    applyTune("1080p Hardware Rays", [
                         "WINMAC_OUTPUT": "1920x1080", "RAYS": "1", "WINMAC_UPSCALER_MODE": nil,
                         "WINMAC_NO_YIELD_TO_ZERO": "1", "WINMAC_METAL_TEX_MIP_DROP": nil
-                    ], clearLowRamExtras: true) } label: {
-                        Label("1080p Hardware Rays", systemImage: "sun.max.fill")
-                    }.buttonStyle(QuickChip()).disabled(s.running)
-                        .help("1080p Balanced (58%) with Metal hardware ray tracing")
-
-                    if changedCount(in: tab) > 0 && search.isEmpty {
-                        Button { resetSection(tab) } label: {
-                            Label("Reset \(tab.rawValue)", systemImage: "arrow.uturn.backward")
-                        }.buttonStyle(QuickChip()).disabled(s.running)
-                    }
+                    ], clearLowRamExtras: true)
                 }
             }
+
             if let tuneNote {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(mint)
-                    Text(tuneNote).font(.callout).foregroundStyle(mint)
-                    Spacer()
+                    Text(tuneNote).font(.callout).foregroundStyle(mint).wraps()
+                    Spacer(minLength: 8)
                     if let prev = tuneUndo {
                         Button("Undo") {
                             s.settings = prev
@@ -228,40 +242,101 @@ struct SettingsPage: View {
                     }
                     Button("OK") { self.tuneNote = nil; tuneUndo = nil }.buttonStyle(.link)
                 }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(mint.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
         }
     }
 
+    private var quickTuneTitle: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "wand.and.stars").foregroundStyle(mint)
+            Text("Quick Presets").font(.headline)
+            if totalChanged > 0 { Tag("\(totalChanged) changed", color: mint) }
+        }
+    }
+
+    private var searchBox: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Search settings…", text: $search)
+                .textFieldStyle(.plain)
+            if !search.isEmpty {
+                Button { search = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .background(steamSurfaceHigh.opacity(0.75), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+    }
+
+    private func presetCard(title: String, subtitle: String, icon: String, badge: String? = nil, accent: Color, action: @escaping () -> Void) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        return Button(action: action) {
+            HStack(spacing: 11) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(accent.opacity(0.16))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: icon).font(.callout.weight(.semibold)).foregroundStyle(accent)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(title).font(.callout.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                        if let badge { Tag(badge, color: accent) }
+                    }
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(steamSurfaceHigh.opacity(0.55), in: shape)
+            .overlay(shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain).disabled(s.running)
+    }
+
     private var sectionBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+        HStack(alignment: .center, spacing: 10) {
+            FlowLayout(spacing: 8, lineSpacing: 8) {
                 ForEach(SettingsTab.allCases) { section in
                     let count = changedCount(in: section)
+                    let labelText = section == .speed ? "Speed & Cache" : section.rawValue
                     Button { tab = section } label: {
                         HStack(spacing: 6) {
                             Image(systemName: icon(for: section))
-                            Text(section.rawValue)
+                            Text(labelText)
                             if count > 0 {
                                 Text("\(count)")
                                     .font(.caption2.weight(.bold)).monospacedDigit()
-                                    .padding(.horizontal, 5).padding(.vertical, 1)
-                                    .background(tab == section ? onMint.opacity(0.2) : mint.opacity(0.18), in: Capsule())
+                                    .padding(.horizontal, 6).padding(.vertical, 1)
+                                    .background(tab == section ? Color.white.opacity(0.22) : mint.opacity(0.20), in: Capsule())
                             }
                         }
                     }.buttonStyle(QuickChip(active: tab == section))
                 }
             }
+            Spacer(minLength: 6)
+            if changedCount(in: tab) > 0 && search.isEmpty {
+                Button { resetSection(tab) } label: {
+                    Label("Reset tab", systemImage: "arrow.uturn.backward")
+                }.buttonStyle(QuickChip()).disabled(s.running)
+            }
         }
     }
 
     private static let lowRamExtraKeys = [
-        "WINMAC_PREBUILT", "WINMAC_METAL_GOVERNOR_GB", "WINMAC_METAL_ASYNC_REAP", "WINMAC_METAL_EVICT_IDLE_WRAPS",
-        "WINMAC_METAL_ALIAS_LAZY", "WINMAC_METAL_TEX_HEAP_CACHE", "WINMAC_METAL_BUF_HEAP_MB", "WINMAC_METAL_RELEASE_BATCH",
+        "WINMAC_PREBUILT", "WINMAC_FILE_CACHE_LEAN", "WINMAC_METAL_GOVERNOR_GB", "WINMAC_METAL_ASYNC_REAP", "WINMAC_METAL_EVICT_IDLE_WRAPS",
+        "WINMAC_METAL_ALIAS_LAZY", "WINMAC_METAL_TEX_HEAP_CACHE", "WINMAC_DIRECT_TEXTURES", "WINMAC_METAL_BUF_HEAP_MB", "WINMAC_METAL_RELEASE_BATCH",
         "WINMAC_IDLE_TEXTURE_MEMORY", "WINMAC_UPLOAD_ASSIST", "WINMAC_UPLOAD_ASSIST_UNTRIED", "WINMAC_DSTORAGE_STORE",
         "WINMAC_KEPT_MIPS_HEADROOM", "WINMAC_NATIVE_ATOMICS",
-        "WINMAC_STREAM_BUDGET", "WINMAC_MAPDATA_BUDGET", "WINMAC_AMBIENT",
+        "WINMAC_STREAM_BUDGET", "WINMAC_MAPDATA_BUDGET", "WINMAC_AMBIENT", "WINMAC_METAL_AMBIENT_FAST_TRIG",
         "WINMAC_METALFX_FG", "WINMAC_LOW_LATENCY", "WINMAC_STEER_RAMP", "WINMAC_DEPTH_OF_FIELD", "WINMAC_HEAT_HAZE",
-        "WINMAC_DSTORAGE_MEMCACHE_MB", "WINMAC_KEPT_MIPS_MB", "WINMAC_ELASTIC_CUT_MB",
+        "WINMAC_DSTORAGE_MEMCACHE_MB", "WINMAC_DSTORAGE_MEMCACHE_ZLIB", "WINMAC_DSTORAGE_MEMCACHE_ZLIB_MB", "WINMAC_KEPT_MIPS_MB", "WINMAC_ELASTIC_CUT_MB", "WINMAC_RELEASE_COPIES",
     ]
 
     private func applyTune(_ name: String, _ changes: [String: String?], enableLog: Bool = false, clearLowRamExtras: Bool = false) {
@@ -308,13 +383,113 @@ struct SettingsPage: View {
                 }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
             }
         case .game:
-            Panel {
+            Panel(spacing: 12) {
+                Toggle(isOn: $s.settings.trackSessionFps) {
+                    Text("Compare FPS & memory after each run")
+                    Text("Automatically measures average FPS, hitches and peak Metal RAM when the game exits, compares against the previous run, and saves to bench-logs/fps-comparison.log.")
+                        .foregroundStyle(.secondary).wraps()
+                }.toggleStyle(.switch)
+                Divider()
                 Toggle(isOn: $s.settings.keepLog) {
-                    Text("Keep a log of each session")
+                    Text("Keep full raw log of each session")
                     Text("Saved in bench-logs in the WinMac folder. Turn it on to look into a crash.").foregroundStyle(.secondary)
                 }.toggleStyle(.switch)
             }
         case .world: EmptyView()
+        }
+    }
+
+    private var dstorageCacheCard: some View {
+        let _ = cacheRefresh
+        let customDir = s.settings.dstorageStoreDir
+        let macDefault = Settings.defaultMacDStorageStoreDir
+        let isMacSSD = customDir == macDefault
+        let activePath = customDir.isEmpty ? "Default (inside Wine prefix on the WinMac drive)" : customDir
+        let bytes = customDir.isEmpty ? 0 : Settings.dstorageCacheBytes(at: customDir)
+        let sizeText = bytes > 0 ? ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) : "Empty"
+        let modeText = s.settings.chosen("WINMAC_DSTORAGE_STORE") ?? "off"
+
+        return Panel(spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "internaldrive.fill").font(.title3).foregroundStyle(mint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("DirectStorage Texture Cache Location").font(.headline)
+                    Text("Stores unpacked textures (`bcpack`, ~700 MB–1.5 GB) on a faster drive so map & asset loading does not fight your external USB SSD. Compiled shaders stay untouched.")
+                        .font(.callout).foregroundStyle(.secondary).wraps()
+                }
+                Spacer(minLength: 8)
+                Tag(isMacSSD ? "Mac Internal SSD" : customDir.isEmpty ? "Default" : "Custom Folder",
+                    color: customDir.isEmpty ? .secondary : mint)
+                if !customDir.isEmpty {
+                    Tag(sizeText, color: bytes > 0 ? steamGreenTop : .secondary)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Image(systemName: "folder.fill").foregroundStyle(mint.opacity(0.85))
+                Text(activePath)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(customDir.isEmpty ? .secondary : .primary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .textSelection(.enabled)
+                Spacer()
+                Text("Mode: \(modeText)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+
+            FlowLayout(spacing: 8, lineSpacing: 8) {
+                Button {
+                    try? FileManager.default.createDirectory(atPath: macDefault, withIntermediateDirectories: true)
+                    s.settings.dstorageStoreDir = macDefault
+                    let curMode = s.settings.chosen("WINMAC_DSTORAGE_STORE")
+                    if curMode == nil || curMode == "0" {
+                        s.settings.choose("WINMAC_DSTORAGE_STORE", "bcpack")
+                    }
+                    cacheRefresh += 1
+                    tuneNote = "DirectStorage cache set to Mac Internal SSD (~/Library/Caches/WinMac/dstorage-store) with bcpack mode."
+                } label: {
+                    Label("Use Mac Internal SSD", systemImage: "bolt.fill")
+                }.buttonStyle(QuickChip(active: isMacSSD)).disabled(s.running)
+
+                Button {
+                    s.choose("dstorage")
+                    cacheRefresh += 1
+                } label: {
+                    Label("Choose Folder…", systemImage: "folder.badge.plus")
+                }.buttonStyle(QuickChip()).disabled(s.running)
+
+                if !customDir.isEmpty {
+                    Button {
+                        try? FileManager.default.createDirectory(atPath: customDir, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(URL(fileURLWithPath: customDir))
+                    } label: {
+                        Label("Reveal", systemImage: "arrow.up.forward.square")
+                    }.buttonStyle(QuickChip())
+
+                    Button {
+                        let fm = FileManager.default
+                        for name in ["data.bin", "index.bin"] {
+                            try? fm.removeItem(atPath: (customDir as NSString).appendingPathComponent(name))
+                        }
+                        cacheRefresh += 1
+                        tuneNote = "Cleared DirectStorage cache files in \(customDir)."
+                    } label: {
+                        Label("Clear Cache", systemImage: "trash")
+                    }.buttonStyle(QuickChip()).disabled(s.running || bytes == 0)
+
+                    Button {
+                        s.settings.dstorageStoreDir = ""
+                        cacheRefresh += 1
+                        tuneNote = "Reset DirectStorage cache location back to default."
+                    } label: {
+                        Label("Reset Default", systemImage: "arrow.uturn.backward")
+                    }.buttonStyle(QuickChip()).disabled(s.running)
+                }
+            }
         }
     }
 
@@ -358,7 +533,7 @@ struct OptionRow: View {
                     .buttonStyle(.borderless).help("Back to the default")
                     .accessibilityLabel("Set \(option.name) back to its default")
             }
-            OptionPicker(s: s, option: option) { select?() }.frame(width: 230, alignment: .trailing).disabled(reason != nil)
+            OptionPicker(s: s, option: option) { select?() }.frame(width: 204, alignment: .trailing).disabled(reason != nil)
         }
         .padding(.horizontal, 16).frame(minHeight: 52)
         .background(selected ? mint.opacity(0.13) : .clear)

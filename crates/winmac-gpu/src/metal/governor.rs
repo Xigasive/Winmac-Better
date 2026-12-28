@@ -166,8 +166,11 @@ pub(crate) fn scanned(empty: bool) {
     NO_COLD_TEXTURES.store(empty, Relaxed);
 }
 
-fn needs_pass(frame: u64, over: bool, asked: bool, empty: bool) -> bool {
-    frame.is_multiple_of(EVICT_EVERY) && (asked || (over && (!empty || frame.is_multiple_of(15))))
+/// Periodic fallback sweep cadence when the previous scan yielded little or nothing (~2.5 s at 24 fps).
+const LOW_YIELD_SWEEP_EVERY: u64 = 60;
+
+fn needs_pass(frame: u64, over: bool, asked: bool, low_yield: bool) -> bool {
+    frame.is_multiple_of(EVICT_EVERY) && (asked || (over && (!low_yield || frame.is_multiple_of(LOW_YIELD_SWEEP_EVERY))))
 }
 
 /// A texture made since the last look took the use past the target.
@@ -196,8 +199,8 @@ pub(crate) fn over() -> u64 {
 }
 
 /// Minimum texture growth since the last look before asking for an early
-/// eviction pass when the previous scan found no cold textures.
-const GROW_REASK_BYTES: u64 = 16 << 20;
+/// eviction pass when the previous scan yielded little or no memory.
+const GROW_REASK_BYTES: u64 = 48 << 20;
 
 fn should_ask_pass(f: Figures, grown: u64, empty: bool) -> bool {
     f.over(grown) > 0 && (!empty || grown >= GROW_REASK_BYTES)
@@ -382,10 +385,11 @@ mod tests {
     fn empty_scans_back_off_until_growth_or_regular_sweep() {
         assert!(needs_pass(5, true, false, false));
         assert!(!needs_pass(10, true, false, true));
-        assert!(needs_pass(15, true, false, true));
+        assert!(!needs_pass(15, true, false, true));
+        assert!(needs_pass(60, true, false, true));
         assert!(needs_pass(10, true, true, true));
         assert!(!needs_pass(11, true, true, false));
-        assert!(!needs_pass(15, false, false, false));
+        assert!(!needs_pass(60, false, false, false));
     }
 
     #[test]

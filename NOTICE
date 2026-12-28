@@ -112,3 +112,11 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+---
+
+Contains parts of HybridMac by bobaknabe,
+https://github.com/TheHandsomeShr3k/HybridMac
+
+GPL-3.0-or-later (`crates/winmac-gpu/src/file_pages.rs`, `apps/winmac/src/pgo.rs`,
+and the `WINMAC_FILE_CACHE_LEAN` file-cache helpers in `tools/macos/metal-bridge.sh`).

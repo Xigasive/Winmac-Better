@@ -27,11 +27,19 @@ struct PlayPage: View {
                 Button("Play without HDR") { answerHDR(false, thenPlay: true) }
                 Button("Cancel", role: .cancel) {}
             } message: { Text(HDRAdvice.text + "\n\n" + HDRAdvice.later) }
+            statusStrip
+            sessionCompareCard
             if wantsHDR { hdrCard }
             goals
-            HStack(alignment: .top, spacing: 14) {
-                checks
-                tips
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 16) {
+                    checks.frame(maxWidth: .infinity, alignment: .topLeading)
+                    tips.frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+                VStack(alignment: .leading, spacing: 16) {
+                    checks
+                    tips
+                }
             }
         }
         .task { await look() }
@@ -99,72 +107,261 @@ struct PlayPage: View {
             .background(mint.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
     }
 
+    private var sessionCompareCard: some View {
+        let on = s.settings.trackSessionFps
+        let latest = s.latestReport
+        let prev = s.previousReport
+        return Panel(spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "chart.line.uptrend.xyaxis").foregroundStyle(on ? mint : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Session FPS Tracker").font(.headline)
+                    Text(on ? "Compares average FPS, hitches and peak Metal RAM after each run against the previous session."
+                         : "Paused. Turn on to automatically compare FPS after every run.")
+                        .font(.caption).foregroundStyle(.secondary).wraps()
+                }
+                Spacer(minLength: 8)
+                if on {
+                    Button { s.scanPastLogs() } label: {
+                        Label("Scan Logs", systemImage: "arrow.clockwise")
+                    }.buttonStyle(QuickChip()).disabled(s.running)
+                    let cmpLog = SessionHistory.logFile(in: logs)
+                    if FileManager.default.fileExists(atPath: cmpLog.path) {
+                        Button { NSWorkspace.shared.open(cmpLog) } label: {
+                            Label("Report Log", systemImage: "doc.text")
+                        }.buttonStyle(QuickChip())
+                    }
+                }
+                Toggle("Track FPS", isOn: $s.settings.trackSessionFps)
+                    .toggleStyle(.switch).labelsHidden()
+                    .help("Turn automatic post-session FPS comparison on or off")
+            }
+
+            if on, let latest {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    let fpsDelta = prev.map { latest.avgFps - $0.avgFps }
+                    compareMetric(
+                        title: "Average FPS",
+                        value: String(format: "%.1f fps", latest.avgFps),
+                        detail: String(format: "min %.1f · max %.1f · GPU %.1f ms", latest.minFps, latest.maxFps, latest.avgGpuMs),
+                        deltaText: fpsDelta.map { String(format: "%+.1f fps %@", $0, $0 >= 0 ? "↑" : "↓") },
+                        deltaGood: (fpsDelta ?? 0) >= 0
+                    )
+
+                    let hitchDelta = prev.map { latest.hitches - $0.hitches }
+                    compareMetric(
+                        title: "Hitches (>100 ms)",
+                        value: "\(latest.hitches)",
+                        detail: String(format: "worst frame %.0f ms · %d frames", latest.worstFrameMs, latest.frames),
+                        deltaText: hitchDelta.map { String(format: "%+d %@", $0, $0 <= 0 ? "↓" : "↑") },
+                        deltaGood: (hitchDelta ?? 0) <= 0
+                    )
+
+                    let ramDelta = prev.map { latest.peakMetalGiB - $0.peakMetalGiB }
+                    compareMetric(
+                        title: "Peak Metal RAM",
+                        value: String(format: "%.2f GiB", latest.peakMetalGiB),
+                        detail: latest.fileCacheSavedMiB > 0
+                            ? "macOS file cache freed: -\(latest.fileCacheSavedMiB) MiB"
+                            : "Target working set: 11.84 GiB",
+                        deltaText: ramDelta.map { String(format: "%+.2f GiB %@", $0, $0 <= 0 ? "↓" : "↑") },
+                        deltaGood: (ramDelta ?? 0) <= 0
+                    )
+
+                    let evictDelta = prev.map { latest.evictionPasses - $0.evictionPasses }
+                    compareMetric(
+                        title: "Governor Evictions",
+                        value: "\(latest.evictionPasses) passes",
+                        detail: latest.evictionPasses == 0 ? "Zero memory thrashing" : "Lower is smoother (0 ideal)",
+                        deltaText: evictDelta.map { String(format: "%+d %@", $0, $0 <= 0 ? "↓" : "↑") },
+                        deltaGood: (evictDelta ?? 0) <= 0
+                    )
+                }
+                HStack(spacing: 8) {
+                    Text("Latest: \(latest.logName)").font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    if let prev {
+                        Text("· vs \(prev.logName)").font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer()
+                }
+            } else if on {
+                Text("No completed gameplay sessions recorded yet. Play a session or click Scan Logs to compare past runs.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func compareMetric(title: String, value: String, detail: String, deltaText: String?, deltaGood: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                if let deltaText {
+                    Tag(deltaText, color: deltaGood ? steamGreenTop : warning)
+                }
+            }
+            Text(value).font(.title3.weight(.bold).monospacedDigit()).foregroundStyle(.white)
+            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+        }
+        .padding(.horizontal, 13).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.black.opacity(0.22), in: shape)
+        .overlay(shape.strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+    }
+
+    private var statusStrip: some View {
+        let runtimeName = s.settings.arm64Translator != nil ? "ARM64EC" : "Rosetta"
+        let outSize = (s.settings.chosen("WINMAC_OUTPUT") ?? "1920x1080").replacingOccurrences(of: "x", with: "×")
+        let cacheActive = !s.settings.dstorageStoreDir.isEmpty
+        let cacheMode = s.settings.chosen("WINMAC_DSTORAGE_STORE") ?? "off"
+        let cacheDetail = cacheActive ? "Custom SSD · \(cacheMode)" : "Default · \(cacheMode)"
+        let modSnap = ModFolderSnapshot.scan(s.settings.modsDir)
+        let modsDetail = s.settings.modsEnabled ? (modSnap.exists ? "\(modSnap.activeCount) active" : "Folder missing") : "Off"
+
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 14) {
+            statusTile(icon: "cpu.fill", title: "Runtime & Output",
+                       value: "\(runtimeName) · \(outSize)",
+                       accent: mint) { open(.settings) }
+            statusTile(icon: "internaldrive.fill", title: "Texture Cache",
+                       value: cacheDetail,
+                       accent: cacheActive ? steamGreenTop : .secondary) { open(.settings) }
+            statusTile(icon: "puzzlepiece.extension.fill", title: "Mods Loader",
+                       value: modsDetail,
+                       accent: s.settings.modsEnabled ? mint : .secondary) { open(.mods) }
+        }
+    }
+
+    private func statusTile(icon: String, title: String, value: String, accent: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(accent.opacity(0.16))
+                        .frame(width: 38, height: 38)
+                    Image(systemName: icon).font(.callout.weight(.semibold)).foregroundStyle(accent)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.caption).foregroundStyle(.secondary)
+                    Text(value).font(.callout.weight(.semibold)).foregroundStyle(.white).lineLimit(1).truncationMode(.tail)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .card()
+        }
+        .buttonStyle(.plain)
+    }
+
     private var hero: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let isPlayAction = !s.running && !s.needsSetup && !s.settings.exe.isEmpty
+        return VStack(alignment: .leading, spacing: 14) {
+            FlowLayout(spacing: 8, lineSpacing: 8) {
                 Tag("WinMac-Better", color: mint)
+                if s.settings.arm64Translator != nil {
+                    Tag("ARM64EC Native", color: steamGreenTop)
+                }
+                if s.settings.chosen("WINMAC_DIRECT_TEXTURES") == "1" {
+                    Tag("Zero-Copy RAM", color: mint)
+                }
+                if !s.settings.dstorageStoreDir.isEmpty {
+                    Tag("Fast SSD Cache", color: steamGreenTop)
+                }
                 if s.settings.modsEnabled {
                     let count = ModFolderSnapshot.scan(s.settings.modsDir).activeCount
-                    Tag(count > 0 ? "Mods: \(count) active" : "Mods On", color: .white)
+                    Tag(count > 0 ? "Mods: \(count)" : "Mods On", color: .white)
                 }
-                Spacer()
             }
-            Spacer(minLength: 0)
-            Text(game).font(.system(size: 34, weight: .bold)).lineLimit(1).truncationMode(.middle).foregroundStyle(.white)
-            Text(s.running ? s.status : s.needsSetup ? "Finish the setup first. It is a one-time job."
-                 : s.settings.exe.isEmpty ? "WinMac plays a copy of the game that you own."
-                 : "Ready to play with \(Goal.current(s.settings).map { "the goal “\($0.name)”" } ?? "your own settings").")
-                .foregroundStyle(.white.opacity(0.85))
-            HStack(spacing: 14) {
-                Button(action: play) {
-                    Label(s.running ? "View log" : s.needsSetup ? "Set up WinMac" : s.settings.exe.isEmpty ? "Choose .exe" : "Play",
-                          systemImage: s.running ? "text.alignleft" : s.needsSetup ? "arrow.down.circle" : s.settings.exe.isEmpty ? "folder.fill" : "play.fill")
-                }.buttonStyle(Primary()).keyboardShortcut(.return, modifiers: .command)
+            Spacer(minLength: 8)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(game).font(.system(size: 34, weight: .heavy, design: .rounded)).lineLimit(1).truncationMode(.middle).foregroundStyle(.white)
+                Text(s.running ? s.status : s.needsSetup ? "Finish the setup first. It is a one-time job."
+                     : s.settings.exe.isEmpty ? "WinMac plays a copy of the game that you own."
+                     : "Ready to play with \(Goal.current(s.settings).map { "“\($0.name)”" } ?? "your custom tune").")
+                    .font(.callout)
+                    .foregroundStyle(.white.opacity(0.84))
+                    .wraps()
+            }
+            // Steam-style frosted action bar at the foot of the library hero.
+            FlowLayout(spacing: 10, lineSpacing: 10) {
+                if isPlayAction {
+                    Button(action: play) {
+                        Label("PLAY", systemImage: "play.fill")
+                    }.buttonStyle(SteamPlayButton()).keyboardShortcut(.return, modifiers: .command)
+                } else {
+                    Button(action: play) {
+                        Label(s.running ? "View log" : s.needsSetup ? "Set up WinMac" : "Choose .exe",
+                              systemImage: s.running ? "text.alignleft" : s.needsSetup ? "arrow.down.circle" : "folder.fill")
+                    }.buttonStyle(Primary()).keyboardShortcut(.return, modifiers: .command)
+                }
                 if s.running {
                     Button("Stop") { s.forceResetIfDead() }
-                        .buttonStyle(.plain).foregroundStyle(.white.opacity(0.9))
+                        .buttonStyle(SteamGlassButton())
                         .help("Clear the running state if the game is no longer open")
                 } else if !s.settings.exe.isEmpty {
-                    Button("Change game…") { s.choose("exe") }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.9))
+                    Button("Change game…") { s.choose("exe") }.buttonStyle(SteamGlassButton())
                 }
-            }.padding(.top, 4)
+                Button { open(.settings) } label: {
+                    Label("Tune Settings", systemImage: "slider.horizontal.3")
+                }.buttonStyle(SteamGlassButton())
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.black.opacity(0.30), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 1))
         }
         .environment(\.colorScheme, .dark)
-        .padding(24).frame(maxWidth: .infinity, minHeight: 230, alignment: .leading)
-        .background(Skyline()).clipShape(RoundedRectangle(cornerRadius: 16))
+        .padding(24).frame(maxWidth: .infinity, minHeight: 248, alignment: .leading)
+        .background(Skyline())
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(.white.opacity(0.12), lineWidth: 1))
+        .shadow(color: .black.opacity(0.38), radius: 18, x: 0, y: 10)
     }
 
     private var goals: some View {
         let current = Goal.current(s.settings)
         let pick = recommended
         let own = ConfigFacts.own(s.settings, in: .app)
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Heading("How should it run?")
+                Heading("Performance Goals")
                 Spacer()
-                Button("Change single settings") { open(.settings) }.buttonStyle(.link)
+                Button("Fine-tune in Settings →") { open(.settings) }.buttonStyle(.link)
             }
             if current == nil { ownCard(own) }
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: 4), spacing: 12) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
                 ForEach(Goal.all) { goal in
                     let on = goal == current
                     let small = ram < goal.minGB
                     Button { choose(goal, current: current) } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(goal.name).font(.headline)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text(goal.name).font(.headline).foregroundStyle(.white)
                                 Spacer(minLength: 4)
-                                if on { Image(systemName: "checkmark.circle.fill").foregroundStyle(mint) }
+                                if on {
+                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(mint)
+                                } else if goal == pick.goal {
+                                    Tag("Recommended", color: mint)
+                                } else if small {
+                                    Tag("Needs \(goal.minGB) GB", color: warning)
+                                }
                             }
                             Text(goal.detail).font(.callout).foregroundStyle(.secondary).wraps()
                             Spacer(minLength: 0)
-                            if goal == pick.goal { Tag("Recommended", color: mint) }
-                            else if small { Tag("Needs \(goal.minGB) GB", color: warning) }
+                            if on && goal == pick.goal {
+                                Tag("Active · Recommended", color: steamGreenTop)
+                            } else if on {
+                                Tag("Active", color: mint)
+                            }
                         }
-                        .padding(14).frame(maxWidth: .infinity, minHeight: 128, alignment: .topLeading)
+                        .padding(16).frame(maxWidth: .infinity, minHeight: 116, alignment: .topLeading)
                         .contentShape(Rectangle()).card(selected: on)
                     }
-                    .buttonStyle(.plain).disabled(s.running || small).opacity(small ? 0.6 : 1)
+                    .buttonStyle(.plain).disabled(s.running || small).opacity(small ? 0.58 : 1)
                     .accessibilityAddTraits(on ? .isSelected : [])
                 }
             }

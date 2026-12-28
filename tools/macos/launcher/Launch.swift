@@ -55,7 +55,7 @@ let display = [
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
-    Option("LOW_LATENCY", "Low-latency pacing", "0:Off|1:On (1 frame)|2:Ultra (0 queued)", "Caps GPU queue depth at present so keyboard, mouse and controller input feel much snappier (pair with Frame generation Off for lowest lag)."),
+    Option("LOW_LATENCY", "Low-latency pacing", "0:Off|balanced:Balanced (2 frames)|1:Snappy (1 frame)|2:Ultra (0 queued)", "Caps GPU queue depth at present. Balanced (2 frames) overlaps CPU & GPU smoothly for higher FPS on Air/16 GB; Snappy (1 frame) minimizes input delay."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
@@ -379,10 +379,30 @@ struct Settings {
     var folder = ""
     var profile = ""
     var keepLog = false
+    var trackSessionFps = true
     var modsEnabled = false
     var modsDir = ""
+    var dstorageStoreDir = ""
     var values: [String: String] = [:]
     var extra: [String: String] = [:]
+
+    static var defaultMacDStorageStoreDir: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/WinMac/dstorage-store").path
+    }
+
+    static func dstorageCacheBytes(at dir: String) -> Int64 {
+        guard !dir.isEmpty else { return 0 }
+        let fm = FileManager.default
+        var total: Int64 = 0
+        for name in ["data.bin", "index.bin"] {
+            let p = (dir as NSString).appendingPathComponent(name)
+            if let attr = try? fm.attributesOfItem(atPath: p), let sz = attr[.size] as? NSNumber {
+                total += sz.int64Value
+            }
+        }
+        return total
+    }
 
     // The switch could previously be saved as a custom Advanced override.
     mutating func migrateAspectRatio() {
@@ -588,12 +608,16 @@ struct Settings {
         result.removeValue(forKey: wineRuntime.id)
         if !profile.isEmpty { result["WINMAC_TITLE_PROFILE"] = profile }
         if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
-        if keepLog { result["WINMAC_METAL_HITCH_MS"] = "100" }
+        if keepLog || trackSessionFps { result["WINMAC_METAL_HITCH_MS"] = "100" }
         if modsEnabled {
             result["WINMAC_MODS"] = "1"
             if !modsDir.isEmpty {
                 result["WINMAC_MODS_DIR"] = "Z:" + modsDir.replacingOccurrences(of: "/", with: "\\")
             }
+        }
+        if !dstorageStoreDir.isEmpty {
+            try? FileManager.default.createDirectory(atPath: dstorageStoreDir, withIntermediateDirectories: true)
+            result["WINMAC_DSTORAGE_STORE_DIR"] = "Z:" + dstorageStoreDir.replacingOccurrences(of: "/", with: "\\")
         }
         for (key, value) in extra where key == "WINEMSYNC" || Self.validCustomKey(key) {
             if !PadOptions.keys.contains(key) { result[key] = value }
@@ -937,7 +961,7 @@ struct Settings {
 
 extension Settings: Codable {
     private enum CodingKeys: String, CodingKey {
-        case exe, folder, profile, keepLog, modsEnabled, modsDir, values, extra
+        case exe, folder, profile, keepLog, trackSessionFps, modsEnabled, modsDir, dstorageStoreDir, values, extra
     }
 
     init(from decoder: Decoder) throws {
@@ -946,8 +970,10 @@ extension Settings: Codable {
         folder = try c.decode(String.self, forKey: .folder)
         profile = try c.decode(String.self, forKey: .profile)
         keepLog = try c.decode(Bool.self, forKey: .keepLog)
+        trackSessionFps = try c.decodeIfPresent(Bool.self, forKey: .trackSessionFps) ?? true
         modsEnabled = try c.decodeIfPresent(Bool.self, forKey: .modsEnabled) ?? false
         modsDir = try c.decodeIfPresent(String.self, forKey: .modsDir) ?? ""
+        dstorageStoreDir = try c.decodeIfPresent(String.self, forKey: .dstorageStoreDir) ?? ""
         values = try c.decode([String: String].self, forKey: .values)
         extra = try c.decode([String: String].self, forKey: .extra)
     }
@@ -990,6 +1016,225 @@ struct LaunchProfile {
         settings.profile = current.profile
         settings.modsEnabled = current.modsEnabled
         settings.modsDir = current.modsDir
+        settings.dstorageStoreDir = current.dstorageStoreDir
+        settings.trackSessionFps = current.trackSessionFps
         return settings
+    }
+}
+
+/// Summary metrics extracted from one gameplay log for automatic session-to-session FPS comparison.
+struct SessionReport: Codable, Identifiable, Equatable {
+    var id: String { logName }
+    let logName: String
+    let date: Date
+    let avgFps: Double
+    let minFps: Double
+    let maxFps: Double
+    let avgGpuMs: Double
+    let worstFrameMs: Double
+    let hitches: Int
+    let peakMetalGiB: Double
+    let evictionPasses: Int
+    let frames: Int
+    let fileCacheSavedMiB: Int
+
+    private static func number(after key: String, in line: Substring) -> Double? {
+        guard let r = line.range(of: key) else { return nil }
+        let tail = line[r.upperBound...]
+        var end = tail.startIndex
+        while end < tail.endIndex {
+            let ch = tail[end]
+            if ch.isNumber || ch == "." || ch == "-" {
+                end = tail.index(after: end)
+            } else {
+                break
+            }
+        }
+        guard end > tail.startIndex else { return nil }
+        return Double(tail[..<end])
+    }
+
+    private static func stripANSI(_ raw: Substring) -> Substring {
+        guard raw.contains("\u{1B}") else { return raw }
+        var out = ""
+        out.reserveCapacity(raw.count)
+        var i = raw.startIndex
+        while i < raw.endIndex {
+            if raw[i] == "\u{1B}" {
+                let next = raw.index(after: i)
+                if next < raw.endIndex && raw[next] == "[" {
+                    i = raw.index(after: next)
+                    while i < raw.endIndex && raw[i] != "m" { i = raw.index(after: i) }
+                    if i < raw.endIndex { i = raw.index(after: i) }
+                    continue
+                }
+            }
+            out.append(raw[i])
+            i = raw.index(after: i)
+        }
+        return Substring(out)
+    }
+
+    static func parse(file: URL) -> SessionReport? {
+        guard let data = try? Data(contentsOf: file), !data.isEmpty else { return nil }
+        let text = String(decoding: data, as: UTF8.self)
+        var fpsSamples: [Double] = []
+        var gpuSamples: [Double] = []
+        var worstMs = 0.0
+        var hitches = 0
+        var peakGiB = 0.0
+        var evictions = 0
+        var maxFrame = 0
+        var maxFileSaved = 0
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            if rawLine.contains("metal frame summary") {
+                let line = stripANSI(rawLine)
+                let frame = Int(number(after: "frame=", in: line) ?? 0)
+                if frame > maxFrame { maxFrame = frame }
+                // Skip early startup/loading frames so the FPS average reflects real gameplay.
+                if frame >= 300, let fps = number(after: "fps=", in: line), fps > 0.5, fps < 240 {
+                    fpsSamples.append(fps)
+                    if let gpu = number(after: "gpu_ms=", in: line), gpu > 0 { gpuSamples.append(gpu) }
+                    if let w = number(after: "worst_ms=", in: line), w > worstMs { worstMs = w }
+                }
+            } else if rawLine.contains("metal hitch:") {
+                let line = stripANSI(rawLine)
+                let frame = Int(number(after: "frame=", in: line) ?? 0)
+                if frame >= 300 {
+                    hitches += 1
+                    if let ms = number(after: " ms=", in: line), ms > worstMs { worstMs = ms }
+                }
+            } else if rawLine.contains("metal memory governor:") {
+                let line = stripANSI(rawLine)
+                if let hi = number(after: "the highest since the last line ", in: line), hi > peakGiB {
+                    peakGiB = hi
+                } else if let use = number(after: "the use ", in: line), use > peakGiB {
+                    peakGiB = use
+                }
+                if let r = line.range(of: " eviction passes for it") {
+                    let prefix = line[..<r.lowerBound]
+                    if let comma = prefix.lastIndex(of: ",") {
+                        let part = prefix[prefix.index(after: comma)...].trimmingCharacters(in: .whitespaces)
+                        if let n = Int(part) { evictions += n }
+                    }
+                }
+            } else if rawLine.contains("memory at periodic: device ") {
+                let line = stripANSI(rawLine)
+                if let alloc = number(after: "memory at periodic: device ", in: line), alloc > peakGiB {
+                    peakGiB = alloc
+                }
+            } else if rawLine.contains("file pages:") {
+                let line = stripANSI(rawLine)
+                if let before = number(after: "there_mib=", in: line), let after = number(after: "left_mib=", in: line) {
+                    let saved = Int(max(0, before - after))
+                    if saved > maxFileSaved { maxFileSaved = saved }
+                }
+            }
+        }
+
+        guard !fpsSamples.isEmpty else { return nil }
+        let avgFps = fpsSamples.reduce(0, +) / Double(fpsSamples.count)
+        let avgGpu = gpuSamples.isEmpty ? 0 : gpuSamples.reduce(0, +) / Double(gpuSamples.count)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
+        let modified = (attrs?[.modificationDate] as? Date) ?? Date()
+        return SessionReport(
+            logName: file.lastPathComponent,
+            date: modified,
+            avgFps: avgFps,
+            minFps: fpsSamples.min() ?? avgFps,
+            maxFps: fpsSamples.max() ?? avgFps,
+            avgGpuMs: avgGpu,
+            worstFrameMs: worstMs,
+            hitches: hitches,
+            peakMetalGiB: peakGiB,
+            evictionPasses: evictions,
+            frames: maxFrame,
+            fileCacheSavedMiB: maxFileSaved
+        )
+    }
+}
+
+enum SessionHistory {
+    static func jsonFile(in dir: URL) -> URL { dir.appendingPathComponent("session-history.json") }
+    static func logFile(in dir: URL) -> URL { dir.appendingPathComponent("fps-comparison.log") }
+
+    static func load(in dir: URL) -> [SessionReport] {
+        guard let data = try? Data(contentsOf: jsonFile(in: dir)) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode([SessionReport].self, from: data)) ?? []
+    }
+
+    static func save(_ reports: [SessionReport], in dir: URL) {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(Array(reports.suffix(30))) {
+            try? data.write(to: jsonFile(in: dir))
+        }
+        writeComparisonLog(reports, in: dir)
+    }
+
+    static func record(_ report: SessionReport, in dir: URL) -> [SessionReport] {
+        var list = load(in: dir).filter { $0.logName != report.logName }
+        list.append(report)
+        list.sort { $0.date < $1.date }
+        let trimmed = Array(list.suffix(30))
+        save(trimmed, in: dir)
+        return trimmed
+    }
+
+    static func scanLogs(in dir: URL, limit: Int = 8) -> [SessionReport] {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return load(in: dir) }
+        let logFiles = urls
+            .filter { $0.pathExtension == "log" && $0.lastPathComponent.hasPrefix("winmac-") }
+            .sorted { a, b in
+                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return da < db
+            }
+            .suffix(limit)
+        var merged = Dictionary(uniqueKeysWithValues: load(in: dir).map { ($0.logName, $0) })
+        for file in logFiles where merged[file.lastPathComponent] == nil {
+            if let report = SessionReport.parse(file: file) {
+                merged[report.logName] = report
+            }
+        }
+        let ordered = merged.values.sorted { $0.date < $1.date }
+        let trimmed = Array(ordered.suffix(30))
+        if !trimmed.isEmpty { save(trimmed, in: dir) }
+        return trimmed
+    }
+
+    private static func writeComparisonLog(_ reports: [SessionReport], in dir: URL) {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        var lines: [String] = [
+            "# WinMac-Better Session FPS & Memory Comparison Log",
+            "# Generated automatically after each run (toggle in Play or Settings -> While you play).",
+            ""
+        ]
+        for i in reports.indices {
+            let cur = reports[i]
+            let prev = i > 0 ? reports[i - 1] : nil
+            let fpsDelta = prev.map { String(format: " (Δ %+.1f fps)", cur.avgFps - $0.avgFps) } ?? ""
+            let hitchDelta = prev.map { String(format: " (Δ %+d)", cur.hitches - $0.hitches) } ?? ""
+            let ramDelta = prev.map { String(format: " (Δ %+.2f GiB)", cur.peakMetalGiB - $0.peakMetalGiB) } ?? ""
+            let fileNote = cur.fileCacheSavedMiB > 0 ? " | FileCache -\(cur.fileCacheSavedMiB) MiB" : ""
+            lines.append(String(
+                format: "[%@] %@ | Avg %.1f fps%@ (min %.1f / max %.1f) | Hitches %d%@ | Peak Metal %.2f GiB%@ | Evict %d | GPU %.1f ms (worst %.0f ms)%@",
+                df.string(from: cur.date), cur.logName, cur.avgFps, fpsDelta, cur.minFps, cur.maxFps,
+                cur.hitches, hitchDelta, cur.peakMetalGiB, ramDelta, cur.evictionPasses,
+                cur.avgGpuMs, cur.worstFrameMs, fileNote
+            ))
+        }
+        try? Data((lines.joined(separator: "\n") + "\n").utf8).write(to: logFile(in: dir))
     }
 }
