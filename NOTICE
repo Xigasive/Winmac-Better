@@ -120,3 +120,21 @@ https://github.com/TheHandsomeShr3k/HybridMac
 
 GPL-3.0-or-later (`crates/winmac-gpu/src/file_pages.rs`, `apps/winmac/src/pgo.rs`,
 and the `WINMAC_FILE_CACHE_LEAN` file-cache helpers in `tools/macos/metal-bridge.sh`).
+
+---
+
+Contains code adapted from the following GPL-3.0-or-later projects:
+
+- vodka-macos (https://github.com/mathiash98/vodka-macos): mimalloc v3 low-commit
+  purge tuning (`WINMAC_MIMALLOC_FAST_PURGE` in `apps/winmac/src/main.rs`).
+- BareMetalVI (https://github.com/BareMetalVI/BareMetalVI): periodic macOS malloc
+  pressure relief (`WINMAC_MALLOC_FLUSH_S` in `tools/macos/metal-bridge.sh`).
+- Silica (https://github.com/Silica01/Silica): audio decoder efficiency-core
+  placement (`WINMAC_AUDIO_ECORES` in `crates/winmac-hle/src/modules/apu.rs`,
+  `crates/winmac-gpu/src/metal/bridge.rs`, and `tools/macos/metal-bridge.sh`).
+- Hayt (https://github.com/dartersfloss/hayt): title thread priority cap
+  (`WINMAC_THREAD_PRIORITY_CAP` in `crates/winmac-hle/src/modules/kernel.rs`).
+- Florida Driving Sim (https://codeberg.org/RobinWithoutBatman/florida-driving-sim):
+  DirectStorage <=12-core worker boost (`WINMAC_DSTORAGE_WORKERS_BOOST` in
+  `crates/winmac-hle/src/modules/dstorage.rs`) and `CmdChordGuard`
+  (`WINMAC_INPUT_CMD_GUARD` in `crates/winmac-hle/src/modules/gameinput_mac.rs`).

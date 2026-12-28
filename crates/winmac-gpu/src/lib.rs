@@ -595,6 +595,13 @@ pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
     metal::bridge::promote_current_thread_qos(realtime)
 }
 
+/// `WINMAC_AUDIO_ECORES`: places the calling audio worker thread on Apple
+/// Silicon efficiency cores (Darwin background band, disk I/O unthrottled).
+#[cfg(windows)]
+pub fn efficiency_thread_qos() -> (bool, i32, i64, i64) {
+    metal::bridge::efficiency_thread_qos()
+}
+
 /// Whether `[at, at + len)` is mapped and writable, without Wine's memory lock; `None`: Wine must be asked.
 pub fn memory_writable(at: usize, len: usize) -> Option<bool> {
     metal::bridge::memory_writable(at, len)

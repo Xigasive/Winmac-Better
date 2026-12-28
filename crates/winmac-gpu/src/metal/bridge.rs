@@ -665,6 +665,36 @@ pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64
     (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
 }
 
+/// `WINMAC_AUDIO_ECORES`: places the calling audio worker thread in Darwin's
+/// background band (`QOS_CLASS_BACKGROUND` + `PRIO_DARWIN_BG`) via the Metal
+/// Unix bridge so Apple Silicon keeps it on efficiency cores while leaving
+/// performance cores free for rendering (adapted from earlier GPL-3.0-or-later
+/// projects; see NOTICE). Returns `(ok, status, qos_rc, band_rc)`.
+pub(crate) fn efficiency_thread_qos() -> (bool, i32, i64, i64) {
+    const QOS_CLASS_BACKGROUND: u64 = 0x09;
+    let bridge = if let Some(&b) = SHARED.get() {
+        b
+    } else if let Ok(b) = Bridge::load() {
+        let _ = SHARED.set(b);
+        b
+    } else {
+        return (false, -1, -1, -1);
+    };
+    let mut args = ThreadQosArgs {
+        qos_class: QOS_CLASS_BACKGROUND,
+        relative: 0,
+        rt_period_ns: 0,
+        rt_comp_ns: 0,
+        rt_constraint_ns: 0,
+        ok: 0,
+        qos_rc: 0,
+        rt_kr: 0,
+    };
+    // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
+    let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
+    (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
+}
+
 /// Which frame threads `WINMAC_METAL_THREAD_PRIORITY` promotes: `1` all, or a list of `submit`, `completion`, `heap`
 /// and `upload`; unset or `0` none.
 fn promotes(value: &str, thread: &str) -> bool {

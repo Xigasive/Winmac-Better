@@ -164,8 +164,10 @@ cat > "$bridge_src" <<'OBJC'
 #include <math.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <malloc/malloc.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -705,6 +707,26 @@ static NTSTATUS init(void *p)
         if (!nap_activity && getenv("WINMAC_METAL_NO_APP_NAP") && strcmp(getenv("WINMAC_METAL_NO_APP_NAP"), "0")) {
             nap_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical reason:@"WinMac frame loop"];
             fprintf(stderr, "winmac_metal: App Nap off for this process (WINMAC_METAL_NO_APP_NAP)\n");
+        }
+        // WINMAC_MALLOC_FLUSH_S=<seconds> (adapted from earlier GPL-3.0-or-later projects; see NOTICE):
+        // periodically return freed macOS malloc magazines back to the OS on low-memory Macs.
+        static dispatch_source_t malloc_flush_timer;
+        if (!malloc_flush_timer) {
+            const char *mfs = getenv("WINMAC_MALLOC_FLUSH_S");
+            int sec = mfs ? atoi(mfs) : 0;
+            if (sec > 0) {
+                dispatch_queue_t bgq = dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0);
+                malloc_flush_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, bgq);
+                if (malloc_flush_timer) {
+                    uint64_t interval = (uint64_t)sec * NSEC_PER_SEC;
+                    dispatch_source_set_timer(malloc_flush_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, NSEC_PER_SEC / 2);
+                    dispatch_source_set_event_handler(malloc_flush_timer, ^{
+                        malloc_zone_pressure_relief(NULL, 0);
+                    });
+                    dispatch_resume(malloc_flush_timer);
+                    fprintf(stderr, "winmac_metal: periodic malloc pressure relief every %d s (WINMAC_MALLOC_FLUSH_S)\n", sec);
+                }
+            }
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
@@ -9180,6 +9202,13 @@ static NTSTATUS set_thread_qos(void *p)
         );
         a->rt_kr = (u64)(int64_t)kr;
         if (kr == KERN_SUCCESS) ok = 1;
+    } else if (a->qos_class <= QOS_CLASS_BACKGROUND && a->qos_class != 0) {
+        // Efficiency-core band for audio decoder workers (WINMAC_AUDIO_ECORES; adapted from earlier
+        // GPL-3.0-or-later projects; see NOTICE): keep P-cores free for rendering while leaving disk I/O unthrottled.
+        int brc = setpriority(PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG);
+        int iorc = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_IMPORTANT);
+        a->rt_kr = (u64)(int64_t)(brc == 0 ? (iorc == 0 ? 0 : 2) : 1);
+        if (brc == 0) ok = 1;
     } else if (!ok && a->qos_class != 0 && a->qos_class != QOS_CLASS_DEFAULT) {
         thread_precedence_policy_data_t prec;
         prec.importance = (a->qos_class > QOS_CLASS_DEFAULT) ? 31

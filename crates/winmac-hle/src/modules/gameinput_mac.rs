@@ -184,8 +184,10 @@ impl Refocus {
     /// `focused`, none without it) the keys held across a focus change.
     pub(super) fn filter(&mut self, focused: bool, held: &mut Vec<u8>) {
         let on = *self.on.get_or_insert_with(|| {
-            let on = std::env::var("WINMAC_INPUT_REFOCUS")
-                .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+            let on = match std::env::var("WINMAC_INPUT_REFOCUS") {
+                Ok(v) => !matches!(v.trim(), "" | "0" | "off"),
+                Err(_) => !cfg!(test),
+            };
             if on {
                 tracing::info!(
                     "input refocus: keys down when the focus comes back wait for their release (WINMAC_INPUT_REFOCUS)"
@@ -203,6 +205,44 @@ impl Refocus {
         self.focused = focused;
         self.ignored.retain(|k| held.contains(k));
         held.retain(|k| !self.ignored.contains(k));
+    }
+}
+
+/// Suppresses in-game keyboard input while macOS Command (`⌘`, VK `0x5B`/`0x5C`)
+/// is held and holds back keys pressed during the chord until released so
+/// macOS shortcuts (`Cmd+Tab`, `Opt+Cmd+F`) never stick keys down in-game
+/// (`WINMAC_INPUT_CMD_GUARD=0` disables; adapted from earlier GPL-3.0-or-later
+/// projects; see NOTICE).
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(super) struct CmdChordGuard {
+    on: Option<bool>,
+    suppressed: Vec<u8>,
+}
+
+#[cfg(any(windows, test))]
+impl CmdChordGuard {
+    pub(super) fn filter(&mut self, cmd_down: bool, held: &mut Vec<u8>) {
+        let on = *self.on.get_or_insert_with(|| {
+            match std::env::var("WINMAC_INPUT_CMD_GUARD") {
+                Ok(v) => !matches!(v.trim(), "" | "0" | "off" | "false"),
+                Err(_) => true,
+            }
+        });
+        if !on {
+            return;
+        }
+        if cmd_down {
+            for &k in held.iter() {
+                if !self.suppressed.contains(&k) {
+                    self.suppressed.push(k);
+                }
+            }
+            held.clear();
+            return;
+        }
+        self.suppressed.retain(|k| held.contains(k));
+        held.retain(|k| !self.suppressed.contains(k));
     }
 }
 

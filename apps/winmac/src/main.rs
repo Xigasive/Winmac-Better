@@ -241,9 +241,34 @@ unsafe extern "system" fn mimalloc_thread_done(_: *mut std::ffi::c_void, reason:
     }
 }
 
+/// Sets mimalloc v3 defaults (adapted from earlier GPL-3.0-or-later projects;
+/// see NOTICE): purge freed pages after 200 ms instead of 1000 ms and commit
+/// page memory on demand to lower unified-memory footprint on 16 GB Macs.
+/// `WINMAC_MIMALLOC_FAST_PURGE=0` disables; explicit `MIMALLOC_*` env vars win.
+#[cfg(all(windows, feature = "mimalloc"))]
+fn tune_mimalloc() {
+    if std::env::var("WINMAC_MIMALLOC_FAST_PURGE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
+        return;
+    }
+    // Option IDs for mimalloc v3 (`libmimalloc-sys` 0.1.49 / `mimalloc` 0.1.52):
+    // `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
+    const MI_OPTION_PURGE_DELAY: i32 = 15;
+    const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+    unsafe extern "C" {
+        fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    }
+    // SAFETY: valid mimalloc v3 option IDs set before worker threads spawn.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
 fn main() -> Result<()> {
     #[cfg(all(windows, target_env = "gnu", target_abi = "llvm", feature = "mimalloc"))]
     start_mimalloc();
+    #[cfg(all(windows, feature = "mimalloc"))]
+    tune_mimalloc();
     #[cfg(winmac_pgo)]
     pgo::start();
     winmac_core::logging::init("info");

@@ -2808,6 +2808,8 @@ mod host {
         native: dualsense::NativePad,
         /// macOS port: `WINMAC_INPUT_REFOCUS`.
         refocus: super::mac::Refocus,
+        /// macOS port: `WINMAC_INPUT_CMD_GUARD`.
+        cmd_guard: super::mac::CmdChordGuard,
         /// macOS port: `WINMAC_INPUT_WATCH`.
         watch: super::mac::Watch,
         /// macOS port: `WINMAC_PAD_REARM`.
@@ -2937,6 +2939,8 @@ mod host {
                     .collect();
             }
             self.refocus.filter(focused, &mut held);
+            let cmd_down = held.contains(&0x5B) || held.contains(&0x5C);
+            self.cmd_guard.filter(cmd_down, &mut held);
             down.extend(held);
             self.watch.keys(&down, now());
             down.into_iter().map(key_state).collect()
