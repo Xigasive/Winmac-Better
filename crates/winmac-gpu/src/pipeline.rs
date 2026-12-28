@@ -110,6 +110,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // (`crate::ray_skip`; nothing while it is off).
                 #[cfg(windows)]
                 crate::ray_skip::note_program(stage, &full.to_hex()[..16], bytes);
+                // And any compute ray programs matched by name under `WINMAC_RAY_EMPTY_PROGRAMS`
+                // (e.g. `reflections` for RT Lite; zero work while unset).
+                #[cfg(windows)]
+                crate::metal::rt::note_empty_program(stage, &full.to_hex()[..16], bytes);
                 // mac: the program `WINMAC_ALPHA_LIGHT` works after
                 // (`crate::alpha_light`; nothing while it is off).
                 #[cfg(windows)]

@@ -39,7 +39,7 @@ let quick = [
     // thing saved, so another choice here puts everything back as it was.
     Option("CONSOLE", "Console profile", "series-x:Series X|ps5-pro:PS5 Pro look (Series X, more detail)", "Series X needs more memory and GPU power."),
     Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10)|1920x1080:1920 × 1080|2304x1440:2304 × 1440 (16:10)|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen with no black bars; At 2304 × 1440 on Series S, set Render quality to 44% to keep most of the frame rate. 2560 × 1440 and 3840 × 2160 need the Series X profile."),
-    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)")
+    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|lite:RT Lite (experimental)|compute:Compute rays|hybrid:Hybrid (experimental)")
 ]
 let renderQuality = Option("UPSCALER_MODE", "Render quality",
     "quality:Quality|" + (44...66).reversed().filter { $0 != 58 }.map { "\($0)%" }.joined(separator: "|"),
@@ -422,7 +422,7 @@ struct Settings {
         ["series-x", "ps5-pro"].contains(values["WINMAC_CONSOLE"] ?? "") || !["2560x1440", "3840x2160"].contains(size)
     }
 
-    var hardwareRays: Bool { values["RAYS"] == "1" }
+    var hardwareRays: Bool { values["RAYS"] == "1" || values["RAYS"] == "lite" }
 
     /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
     /// whatever FSR 4 choice is saved, so the default is named for it and the FSR 4 choices cannot be picked.
@@ -532,6 +532,7 @@ struct Settings {
         switch values["RAYS"] {
         case "0": "Usually fastest overall. Even fill lighting without ray tracing."
         case "1": "Usually the fastest ray tracing on supported Macs. Uses Metal ray queries."
+        case "lite": "Experimental for M4 Air (16 GB). Keeps ray-traced lighting, shadows and probes, while skipping VBuffer reflections to reduce GPU load. Glass and wet roads may reflect sky instead of objects."
         case "compute": "Slower ray tracing without hardware ray queries. Try 1280 × 720 for better performance."
         case "hybrid": "Experimental. Needs your own shader folder (custom variable WINMAC_SHADERS_DIR); without one it runs as Hardware rays."
         default: "Normally uses fill lighting. Choose No rays for speed or Hardware rays for fast ray tracing."

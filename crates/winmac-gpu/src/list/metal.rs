@@ -1052,6 +1052,7 @@ impl Recording {
         if p.heap_only_rtas && crate::mac_switches::ray_queries() {
             if let Some((shader, _)) = p.stages.first() {
                 crate::metal::rt::heap_query_bound(&shader.hash);
+                crate::metal::rt::heap_empty_warn(&shader.hash);
             }
         }
         let Some(twin) = self.view_twin() else { return };

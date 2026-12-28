@@ -2636,24 +2636,123 @@ pub(crate) fn query_bound(hash: &str, slot: u8, dword: u32, named: bool) {
     }
 }
 
-/// `WINMAC_RAY_EMPTY_PROGRAMS=<hash>,...`: whether program `hash`'s structure slots get the empty top level, so its
-/// rays miss at once (a program whose rays cost more than they show). Adapted from earlier GPL-3.0-or-later projects
-/// (see NOTICE).
-pub(crate) fn empty_program(hash: &str) -> bool {
-    static LIST: OnceLock<Vec<String>> = OnceLock::new();
-    let list = LIST.get_or_init(|| {
-        let list: Vec<String> = std::env::var("WINMAC_RAY_EMPTY_PROGRAMS")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !list.is_empty() {
-            tracing::info!(?list, "WINMAC_RAY_EMPTY_PROGRAMS: these programs' rays miss");
+/// Parsed `WINMAC_RAY_EMPTY_PROGRAMS=<entry>,...` specification.
+/// Each entry can be:
+/// - a 16-character shader hash (exact case-insensitive match),
+/// - `reflections` (matches `CS_RaytraceVBuffer_*` reflection shaders excluding `Voxels`),
+/// - or a shader program-name prefix (e.g. `CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed`).
+struct EmptySpec {
+    hashes: Vec<String>,
+    reflections: bool,
+    name_prefixes: Vec<String>,
+}
+
+fn empty_spec() -> &'static EmptySpec {
+    static SPEC: OnceLock<EmptySpec> = OnceLock::new();
+    SPEC.get_or_init(|| {
+        let mut hashes = Vec::new();
+        let mut reflections = false;
+        let mut name_prefixes = Vec::new();
+        let raw = std::env::var("WINMAC_RAY_EMPTY_PROGRAMS").unwrap_or_default();
+        for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let low = token.to_ascii_lowercase();
+            if low == "reflections" {
+                reflections = true;
+            } else if low.len() == 16 && low.bytes().all(|b| b.is_ascii_hexdigit()) {
+                hashes.push(low);
+            } else {
+                name_prefixes.push(low);
+            }
         }
-        list
-    });
-    !list.is_empty() && list.iter().any(|h| h.eq_ignore_ascii_case(hash))
+        if !hashes.is_empty() || reflections || !name_prefixes.is_empty() {
+            tracing::info!(
+                ?hashes,
+                reflections,
+                ?name_prefixes,
+                "WINMAC_RAY_EMPTY_PROGRAMS: matched programs' rays miss"
+            );
+        }
+        EmptySpec { hashes, reflections, name_prefixes }
+    })
+}
+
+static EMPTY_MATCHED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+/// Records compute shader `hash` if its container name matches `WINMAC_RAY_EMPTY_PROGRAMS`
+/// (`reflections` or a program-name prefix). Zero work when no name filters are set.
+pub(crate) fn note_empty_program(stage: &str, hash: &str, container: &[u8]) {
+    if stage != "compute" {
+        return;
+    }
+    let spec = empty_spec();
+    if !spec.reflections && spec.name_prefixes.is_empty() {
+        return;
+    }
+    let Some(name) = crate::ray_skip::program_name(container) else {
+        return;
+    };
+    let is_reflection = spec.reflections
+        && name.starts_with("CS_RaytraceVBuffer")
+        && !name.contains("Voxels");
+    let low_name = if is_reflection || spec.name_prefixes.is_empty() {
+        String::new()
+    } else {
+        name.to_ascii_lowercase()
+    };
+    let prefix_hit = !is_reflection
+        && spec.name_prefixes.iter().any(|p| low_name.starts_with(p));
+    if is_reflection || prefix_hit {
+        let mut set = EMPTY_MATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        let inserted = set
+            .get_or_insert_with(std::collections::HashSet::new)
+            .insert(hash.to_ascii_lowercase());
+        if inserted {
+            tracing::info!(
+                hash,
+                program = %name,
+                "WINMAC_RAY_EMPTY_PROGRAMS: matched compute program (rays will miss)"
+            );
+        }
+    }
+}
+
+/// `WINMAC_RAY_EMPTY_PROGRAMS=<hash|reflections|prefix>,...`: whether program `hash`'s structure slots get the empty
+/// top level, so its rays miss at once (a program whose rays cost more than they show). Adapted from earlier
+/// GPL-3.0-or-later projects (see NOTICE).
+pub(crate) fn empty_program(hash: &str) -> bool {
+    let spec = empty_spec();
+    let matched = (!spec.hashes.is_empty() && spec.hashes.iter().any(|h| h.eq_ignore_ascii_case(hash)))
+        || ((spec.reflections || !spec.name_prefixes.is_empty())
+            && EMPTY_MATCHED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|set| set.contains(&hash.to_ascii_lowercase())));
+    if matched {
+        static BOUND: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+        if !bound.iter().any(|h| h.eq_ignore_ascii_case(hash)) {
+            bound.push(hash.to_owned());
+            tracing::info!(hash, "WINMAC_RAY_EMPTY_PROGRAMS: first empty-scene dispatch for program");
+        }
+    }
+    matched
+}
+
+/// Logs once if a program matched by `WINMAC_RAY_EMPTY_PROGRAMS` traces exclusively through the bindless resource heap.
+pub(crate) fn heap_empty_warn(hash: &str) {
+    if !empty_program(hash) {
+        return;
+    }
+    static WARNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if !warned.iter().any(|h| h.eq_ignore_ascii_case(hash)) {
+        warned.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            "WINMAC_RAY_EMPTY_PROGRAMS: program traces via bindless resource heap (not table-bound t248..t251)"
+        );
+    }
 }
 
 /// Logs the first dispatch of a program that traces through the resource heap.
