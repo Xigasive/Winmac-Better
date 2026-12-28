@@ -336,7 +336,7 @@ pub(crate) fn present(
     };
     enqueue_submit(SubmitJob::Present { frame, size, texture, pq, overlay });
     let ll = low_latency_mode();
-    if ll > 0 && !crate::anti_lag::holding() {
+    if ll > 0 {
         wait_low_latency(m, prev_serial, ll);
     }
 }

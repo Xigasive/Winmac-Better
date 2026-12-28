@@ -1289,9 +1289,10 @@ static BOOL present_mtl4_body_impl(
                             uint32_t fg_qgen = m4q_epoch(M4Q_MAIN);
                             MTL4CommitOptions *fgopts = [MTL4CommitOptions new];
                             u64 fg_commit_ns = now_ns();
+                            const u64 fg_al_which = al_part_for(frame_id);
                             [fgopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                                 (void)fg_retain;
-                                al_pair_over('g', frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
+                                al_part_over(fg_al_which, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
                                 mtl4_slow_note("frame generation", fg_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
                                 if (fb.error) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -1306,7 +1307,6 @@ static BOOL present_mtl4_body_impl(
                                 free(fg_gtr_copy);
                                 dispatch_semaphore_signal(fgsem);
                             }];
-                            al_sends(frame_id, 0);
                             [q4 commit:&cb_fg4 count:1 options:fgopts];
                             mtl4_last_on_m3 = 0;
 

@@ -1778,10 +1778,10 @@ pub(crate) fn wrap_step(at: usize, len: usize, lazy: bool) {
     wrap_range(m, at, len, 0, lazy && lazy_residency());
 }
 
-/// mac (`crate::pager`): whether the wrap that starts at `at` is one, and
-/// its buffer still not resident (nothing has handed it to GPU work).
+/// mac (`crate::pager`): whether the step at `at` has not been handed to GPU work
+/// (either still wrapped lazily, or already unwired by cold-wrap eviction because GPU never touched it).
 pub(crate) fn step_waits(at: usize) -> bool {
-    WRAPS.read().unwrap_or_else(|e| e.into_inner()).get(&at).is_some_and(|w| w.lazy.load(Ordering::Acquire))
+    WRAPS.read().unwrap_or_else(|e| e.into_inner()).get(&at).map_or(true, |w| w.lazy.load(Ordering::Acquire))
 }
 
 /// [`wrap`]'s one range; `lazy`: its buffer is not resident until used.
@@ -2575,12 +2575,13 @@ fn select_cold_unexposed_wraps(
     exposed_or_covered: &std::collections::HashSet<u32>,
     pinned_wids: &std::collections::HashSet<u64>,
     max_evict: usize,
+    include_lazy: bool,
 ) -> Vec<(usize, usize, u64)> {
     let mut eligible: Vec<(u64, usize, usize, u64)> = entries
         .iter()
         .filter(|c| {
             c.owned
-                && !c.lazy
+                && (include_lazy || !c.lazy)
                 && !c.touched
                 && frame.saturating_sub(c.last_used) >= min_age
                 && !c.page_id.is_some_and(|id| exposed_or_covered.contains(&id))
@@ -2593,16 +2594,23 @@ fn select_cold_unexposed_wraps(
 }
 
 fn evict_cold_unexposed_wraps(frame: u64) {
-    if !evict_idle_wraps_on() || super::governor::over() == 0 {
+    if !evict_idle_wraps_on() {
         return;
     }
+    let over_target = super::governor::over() > 0;
     const MIN_AGE: u64 = 300;
     const MAX_EVICT_WRAPS: usize = 32;
     let cands: Vec<ColdWrapCandidate> = {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for (&start, w) in map.iter() {
-            if !w.owned || w.lazy.load(Ordering::Acquire) || w.touched.load(Ordering::Acquire) {
+            let is_lazy = w.lazy.load(Ordering::Acquire);
+            if !w.owned || w.touched.load(Ordering::Acquire) {
+                continue;
+            }
+            // Under target, still reap cold untouched lazy wraps (releasing unused `MTLBuffer`s
+            // outside the residency set); over target, reap both lazy and resident untouched wraps.
+            if !over_target && !is_lazy {
                 continue;
             }
             let last_used = w.last_used.load(Ordering::Relaxed);
@@ -2615,7 +2623,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                 wrap_id: w.wrap_id,
                 page_id: w.id,
                 owned: true,
-                lazy: false,
+                lazy: is_lazy,
                 touched: false,
                 last_used,
             });
@@ -2629,13 +2637,14 @@ fn evict_cold_unexposed_wraps(frame: u64) {
     let wids: Vec<u64> = cands.iter().map(|c| c.wrap_id).collect();
     let exposed = super::pages::exposed_or_covered_ids(&page_ids);
     let pinned = crate::descriptor::metal::live_uses_in_batch(&wids);
-    let chosen = select_cold_unexposed_wraps(&cands, frame, MIN_AGE, &exposed, &pinned, MAX_EVICT_WRAPS);
+    let chosen = select_cold_unexposed_wraps(&cands, frame, MIN_AGE, &exposed, &pinned, MAX_EVICT_WRAPS, true);
     if chosen.is_empty() {
         return;
     }
     let mut retired_handles: Vec<Handle> = Vec::new();
     let mut live_ids: Vec<u32> = Vec::new();
     let mut deferred_unmaps: Vec<(u32, u64, u64)> = Vec::new();
+    let mut unwired_total_bytes = 0u64;
     {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
@@ -2644,10 +2653,11 @@ fn evict_cold_unexposed_wraps(frame: u64) {
         let mut recheck_wids = Vec::with_capacity(chosen.len());
         for (start, len, wid) in chosen {
             let Some(w) = map.get(&start) else { continue };
+            let is_lazy = w.lazy.load(Ordering::Acquire);
             if w.wrap_id != wid
                 || w.len != len
                 || !w.owned
-                || w.lazy.load(Ordering::Acquire)
+                || (!over_target && !is_lazy)
                 || w.touched.load(Ordering::Acquire)
                 || frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < MIN_AGE
             {
@@ -2694,6 +2704,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
         if retired_handles.is_empty() {
             return;
         }
+        unwired_total_bytes = total_bytes;
         WRAPPED.fetch_sub(total_bytes, Ordering::Relaxed);
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -2703,6 +2714,14 @@ fn evict_cold_unexposed_wraps(frame: u64) {
             unwired.insert(s, l);
         }
         UNWIRED_WRAPS_LEN.store(unwired.len(), Ordering::Release);
+    }
+    if unwired_total_bytes > 0 {
+        tracing::info!(
+            count = retired_handles.len(),
+            mib = format_args!("{:.1}", unwired_total_bytes as f64 / (1u64 << 20) as f64),
+            over_target,
+            "metal cold wraps unwired (re-wraps on demand)"
+        );
     }
     if !live_ids.is_empty() || !deferred_unmaps.is_empty() {
         let token = super::queue::pending_token();
@@ -3825,8 +3844,10 @@ mod tests {
         ];
         let exposed = std::collections::HashSet::from([5u32]);
         let pinned = std::collections::HashSet::from([6u64]);
-        let picked = select_cold_unexposed_wraps(&entries, 600, 300, &exposed, &pinned, 2);
+        let picked = select_cold_unexposed_wraps(&entries, 600, 300, &exposed, &pinned, 2, false);
         assert_eq!(picked, vec![(0x9000, 0x4000, 9), (0x8000, 0x1000, 8)]);
+        let picked_lazy = select_cold_unexposed_wraps(&entries, 600, 300, &exposed, &pinned, 2, true);
+        assert_eq!(picked_lazy, vec![(0x2000, 0x1000, 2), (0x9000, 0x4000, 9)]);
     }
 
     #[test]

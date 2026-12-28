@@ -720,7 +720,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     static double total_ram_gb = 0.0;
     static double disp_fps = -1.0, disp_ms = -1.0, disp_shown = -1.0;
     static u64 last_update = 0;
-    static double disp_cpu = -1.0, disp_ram_gb = -1.0;
+    static double disp_cpu = -1.0, disp_ram_gb = -1.0, disp_metal_gb = -1.0, disp_comp_gb = -1.0;
     static int disp_thermal = -1;
     static u64 last_sys_update = 0;
     static int have_cpu = 0;
@@ -799,15 +799,22 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
         task_vm_info_data_t vm;
         mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vcnt) == KERN_SUCCESS) {
-            u64 bytes = vm.phys_footprint ? (u64)vm.phys_footprint : (u64)vm.resident_size;
-            disp_ram_gb = (double)bytes / 1073741824.0;
+            u64 foot_bytes = vm.phys_footprint ? (u64)vm.phys_footprint : (u64)vm.resident_size;
+            u64 metal_bytes = device ? (u64)device.currentAllocatedSize : 0;
+            u64 dram_est = (u64)vm.resident_size + ((u64)vm.compressed / 3u);
+            u64 active_bytes = metal_bytes > dram_est ? metal_bytes : dram_est;
+            disp_ram_gb = (double)active_bytes / 1073741824.0;
+            disp_metal_gb = (double)metal_bytes / 1073741824.0;
+            disp_comp_gb = (double)vm.compressed / 1073741824.0;
             static u64 last_foot_log = 0;
             if (last_foot_log == 0 || now - last_foot_log >= 60000000000ull) {
                 last_foot_log = now;
-                fprintf(stderr, "winmac_metal: process memory (60 s): phys_footprint %.2f GiB, reusable %.2f GiB, compressed %.2f GiB, resident %.2f GiB\n",
-                        (double)bytes / 1073741824.0,
+                fprintf(stderr, "winmac_metal: process memory (60 s): active %.2f GiB, metal %.2f GiB, phys_footprint %.2f GiB, reusable %.2f GiB, compressed %.2f GiB, resident %.2f GiB\n",
+                        disp_ram_gb,
+                        disp_metal_gb,
+                        (double)foot_bytes / 1073741824.0,
                         (double)vm.reusable / 1073741824.0,
-                        (double)vm.compressed / 1073741824.0,
+                        disp_comp_gb,
                         (double)vm.resident_size / 1073741824.0);
             }
         }
@@ -917,7 +924,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
         if (gpu_errs > 0) {
             alert_level = 2;
             snprintf(row2, sizeof(row2), "\x02 ! GPU ERR \x02 %llu", (unsigned long long)gpu_errs);
-        } else if (disp_ram_gb >= total_ram_gb * 0.93) {
+        } else if (disp_metal_gb >= total_ram_gb * 0.72 || disp_comp_gb >= total_ram_gb * 0.72) {
             alert_level = 2;
             snprintf(row2, sizeof(row2), "\x02 ! RAM SWAP \x02 %.1fG", disp_ram_gb);
         } else if (disp_thermal >= 3) {
@@ -935,7 +942,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
                 snprintf(row2, sizeof(row2), "\x02 ! HOT \x02 %d^C H%d", disp_temp_c, disp_thermal);
             else
                 snprintf(row2, sizeof(row2), "\x02 ! HOT \x02 HEAT %d", disp_thermal);
-        } else if (disp_ram_gb >= total_ram_gb * 0.84) {
+        } else if (disp_metal_gb >= total_ram_gb * 0.68 || disp_ram_gb >= total_ram_gb * 0.80) {
             alert_level = 1;
             snprintf(row2, sizeof(row2), "\x02 ! HIGH RAM \x02 %.1fG", disp_ram_gb);
         } else if (disp_fps >= 0.0 && disp_fps < 15.0) {

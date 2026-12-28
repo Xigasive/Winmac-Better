@@ -499,9 +499,9 @@ fn lower_budget() {
     let mut auto_16gb = false;
     #[cfg(windows)]
     if asked == 0 && std::env::var("WINMAC_STREAM_BUDGET").as_deref() != Ok("0") {
-        // On 16 GB Macs, cap the title's 4 GB console stream pool at 2816 MB so stale far-away
-        // city chunks recycle ~1.16 GB earlier instead of pushing process phys_footprint into swap.
-        const AUTO_16GB_BUDGET: u64 = 2816 << 20;
+        // On 16 GB Macs, cap the title's 4 GB console stream pool at 3200 MB so stale far-away
+        // city chunks recycle ~777 MB earlier without causing budget refusals during fast driving.
+        const AUTO_16GB_BUDGET: u64 = 3200 << 20;
         const SIXTEEN_GB_CEIL: u64 = 17 << 30;
         if own > AUTO_16GB_BUDGET
             && crate::metal::metal()

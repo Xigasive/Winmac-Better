@@ -930,6 +930,22 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// On-demand input polling (`WINMAC_INPUT_FRESH`): `[wanted, done]`.
+    wanted: Mutex<[u64; 2]>,
+    want: Condvar,
+    read: Condvar,
+}
+
+/// On-demand input polling right after anti-lag releases the frame (`WINMAC_INPUT_FRESH`):
+/// defaults on when `WINMAC_ANTI_LAG` is active unless explicitly set to `0`.
+fn input_fresh() -> bool {
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let said = *EXPLICIT.get_or_init(|| match std::env::var("WINMAC_INPUT_FRESH").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    });
+    said.unwrap_or_else(winmac_gpu::anti_lag::on)
 }
 
 // SAFETY: the back pointers are set before the hub is shared and never
@@ -971,6 +987,9 @@ impl Hub {
                 controls_watcher: bind::Watcher::default(),
             }),
             returned: Condvar::new(),
+            wanted: Mutex::new([0, 0]),
+            want: Condvar::new(),
+            read: Condvar::new(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -993,7 +1012,7 @@ impl Hub {
             // input the title got; a poll that panics is logged and the next one runs.
             let mut panics = 0u32;
             loop {
-                winmac_gpu::pause::sleep(POLL);
+                let done = hub.until_wanted();
                 crate::population::look_beside_input();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.poll())).is_err() {
                     panics += 1;
@@ -1001,9 +1020,35 @@ impl Hub {
                         tracing::error!(panics, "input: a poll panicked; input goes on with the next poll");
                     }
                 }
+                if done != 0 {
+                    let mut wanted = lock(&hub.wanted);
+                    if wanted[1] < done {
+                        wanted[1] = done;
+                        hub.read.notify_all();
+                    }
+                }
             }
         });
         hub
+    }
+
+    /// Waits for `POLL` or until `freshen` requests an immediate fresh input sample.
+    fn until_wanted(&self) -> u64 {
+        let wanted = lock(&self.wanted);
+        self.want
+            .wait_timeout_while(wanted, POLL, |w| w[0] == w[1])
+            .unwrap_or_else(|e| e.into_inner())
+            .0[0]
+    }
+
+    /// Requests an immediate fresh poll on the poll thread (`WINMAC_INPUT_FRESH`) right before
+    /// the title reads input so 8 ms polling latency is eliminated.
+    fn freshen(&self) {
+        let mut wanted = lock(&self.wanted);
+        wanted[0] += 1;
+        let mine = wanted[0];
+        self.want.notify_one();
+        let _ = self.read.wait_timeout_while(wanted, Duration::from_millis(6), |w| w[1] < mine);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -1461,9 +1506,9 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
-    // mac: `WINMAC_ANTI_LAG`: hold right before reading controller/keyboard input so input enters the frame as late as possible.
-    winmac_gpu::anti_lag::looks(None::<fn()>);
     let hub = hub(this);
+    // mac: `WINMAC_ANTI_LAG` + `WINMAC_INPUT_FRESH`: hold before input read, then sample fresh host state immediately.
+    winmac_gpu::anti_lag::looks(input_fresh().then_some(|| hub.freshen()));
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]

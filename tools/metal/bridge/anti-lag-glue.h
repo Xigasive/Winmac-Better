@@ -19,7 +19,7 @@ static int al_mode(void)
     if (menu >= 0) return menu;
     if (mode < 0) {
         const char *e = getenv("WINMAC_ANTI_LAG");
-        const int m = e ? atoi(e) : 0;
+        const int m = e ? atoi(e) : 1;
         mode = (m < 0 || m > 3) ? 0 : m;
     }
     return mode;
@@ -110,6 +110,26 @@ static void al_takes(u64 waited)
     if (!al_mode()) return;
     al_begun = al_now();
     al_handed = al_begun - waited * 1e-9;
+}
+static struct al_picture *al_of(unsigned nr);
+static u64 al_part_for(u64 frame)
+{
+    if (!al_mode() || !frame) return 0;
+    const double now = al_now();
+    u64 which = 0;
+    os_unfair_lock_lock(&al_lock);
+    struct al_picture *p = al_of((unsigned)frame);
+    if (p) {
+        if (p->f.parts < AL_PARTS) {
+            p->f.part[p->f.parts] = (ALPart){ .ready = now, .begun = now, .sent = now };
+            which = (u64)p->f.nr << 8 | (u64)++p->f.parts;
+            p->open++;
+        } else {
+            p->f.lost = 1;
+        }
+    }
+    os_unfair_lock_unlock(&al_lock);
+    return which;
 }
 static u64 al_part(void)
 {

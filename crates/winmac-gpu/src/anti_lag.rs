@@ -18,14 +18,14 @@ static HOLDING: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title's threads tell anything: defaults to on (`1`) on the native Metal backend unless
 /// `WINMAC_ANTI_LAG=0`, then follows the in-game settings menu ([`turned`]).
-pub(crate) fn on() -> bool {
+pub fn on() -> bool {
     #[cfg(windows)]
     {
         static ENVIRONMENT: Once = Once::new();
         ENVIRONMENT.call_once(|| {
             let mode = match std::env::var("WINMAC_ANTI_LAG") {
                 Ok(v) => v.trim().parse::<usize>().unwrap_or(0),
-                Err(_) => 0,
+                Err(_) => 1,
             };
             let what = [
                 "the title looks at the controller as late as it can",
@@ -42,8 +42,8 @@ pub(crate) fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// Whether anti-lag is actively pacing input reads (so post-input `WINMAC_LOW_LATENCY` waits yield to it).
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Whether anti-lag is actively pacing input reads.
+#[allow(dead_code)]
 pub(crate) fn holding() -> bool {
     on() && HOLDING.load(Ordering::Relaxed)
 }
