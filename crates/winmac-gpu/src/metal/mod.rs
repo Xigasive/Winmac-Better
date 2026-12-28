@@ -63,8 +63,8 @@ use bridge::{
 };
 #[cfg(windows)]
 use bridge::{
-    AntiLagArgs, DisplayArgs, LayerArgs, NewBufferArgs, PanelArgs, PresentArgs, ResidentArgs, SubmitArgs, WaitArgs,
-    WrapArgs,
+    AdviseFreeArgs, AdviseRange, AntiLagArgs, DisplayArgs, LayerArgs, NewBufferArgs, PanelArgs, PresentArgs,
+    ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
 };
 #[cfg(windows)]
 pub(crate) use bridge::{SamplerArgs, TextureArgs, ViewArgs};
@@ -842,6 +842,30 @@ impl Metal {
         unsafe { self.bridge.call(Call::Submit, &mut a) };
         SUBMIT_ALL_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+    }
+
+    /// Marks freed anonymous CPU-half pager ranges `MADV_FREE_REUSABLE` in macOS XNU (`Call::AdviseFree`),
+    /// returning the total bytes accepted by `madvise`.
+    pub(crate) fn advise_free(&self, ranges: &[(u64, u64)]) -> u64 {
+        if ranges.is_empty() {
+            return 0;
+        }
+        let mut reclaimed = 0u64;
+        for chunk in ranges.chunks(1024) {
+            let mut buf: Vec<AdviseRange> = chunk.iter().map(|&(addr, len)| AdviseRange { addr, len }).collect();
+            let mut a = AdviseFreeArgs {
+                ptr: buf.as_mut_ptr() as u64,
+                count: buf.len() as u64,
+                reclaimed_bytes: 0,
+                ok: 0,
+            };
+            // SAFETY: `AdviseFreeArgs` and `AdviseRange` match `advise-free.h`; `buf` outlives the call.
+            unsafe { self.bridge.call(Call::AdviseFree, &mut a) };
+            if a.ok != 0 {
+                reclaimed = reclaimed.saturating_add(a.reclaimed_bytes);
+            }
+        }
+        reclaimed
     }
 
     /// Pre-input anti-lag event or pre-input hold (`Call::AntiLag`).

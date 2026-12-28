@@ -9346,6 +9346,7 @@ static NTSTATUS archive_stats(void *p)
 
 #include "memory-writable.h" // 31
 #include "release-batch.h" // 32
+#include "advise-free.h" // 34
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init_ct,
     nop_ct,
@@ -9381,6 +9382,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     memory_writable,
     release_batch,
     anti_lag,
+    advise_free,
 };
 OBJC
 /usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" $bridge_opt -g -fobjc-arc -fvisibility=hidden \

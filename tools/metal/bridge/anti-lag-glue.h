@@ -19,7 +19,7 @@ static int al_mode(void)
     if (menu >= 0) return menu;
     if (mode < 0) {
         const char *e = getenv("WINMAC_ANTI_LAG");
-        const int m = e ? atoi(e) : 1;
+        const int m = e ? atoi(e) : 0;
         mode = (m < 0 || m > 3) ? 0 : m;
     }
     return mode;

@@ -25,7 +25,7 @@ pub(crate) fn on() -> bool {
         ENVIRONMENT.call_once(|| {
             let mode = match std::env::var("WINMAC_ANTI_LAG") {
                 Ok(v) => v.trim().parse::<usize>().unwrap_or(0),
-                Err(_) => 1,
+                Err(_) => 0,
             };
             let what = [
                 "the title looks at the controller as late as it can",

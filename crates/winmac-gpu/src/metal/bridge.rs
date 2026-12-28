@@ -62,6 +62,25 @@ pub(crate) enum Call {
     MemoryWritable = 31,
     ReleaseBatch = 32,
     AntiLag = 33,
+    AdviseFree = 34,
+}
+
+/// One 64 KiB-aligned CPU-half range for entry 34 (`advise_free`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct AdviseRange {
+    pub(crate) addr: u64,
+    pub(crate) len: u64,
+}
+
+/// Entry 34 (`advise_free`): marks freed CPU-half pager ranges `MADV_FREE_REUSABLE`.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct AdviseFreeArgs {
+    pub(crate) ptr: u64,
+    pub(crate) count: u64,
+    pub(crate) reclaimed_bytes: u64,
+    pub(crate) ok: u64,
 }
 
 /// Entry 33 (`anti_lag`): pre-input anti-lag events and pre-input hold (all times in ns).

@@ -495,7 +495,23 @@ fn lower_budget() {
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let mut asked = ASKED.load(Relaxed) & !0xFFFF;
+    let mut auto_16gb = false;
+    #[cfg(windows)]
+    if asked == 0 && std::env::var("WINMAC_STREAM_BUDGET").as_deref() != Ok("0") {
+        // On 16 GB Macs, cap the title's 4 GB console stream pool at 2816 MB so stale far-away
+        // city chunks recycle ~1.16 GB earlier instead of pushing process phys_footprint into swap.
+        const AUTO_16GB_BUDGET: u64 = 2816 << 20;
+        const SIXTEEN_GB_CEIL: u64 = 17 << 30;
+        if own > AUTO_16GB_BUDGET
+            && crate::metal::metal()
+                .and_then(|m| m.host_memory())
+                .is_some_and(|(total, ..)| total > 0 && total <= SIXTEEN_GB_CEIL)
+        {
+            asked = AUTO_16GB_BUDGET;
+            auto_16gb = true;
+        }
+    }
     if asked == 0 {
         record_base_budgets(t, own);
         return;
@@ -518,13 +534,14 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    BUDGET_FROM.store(BUDGET_ASKED, Relaxed);
+    BUDGET_FROM.store(if auto_16gb { BUDGET_ELASTIC } else { BUDGET_ASKED }, Relaxed);
     record_base_budgets(t, asked);
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (WINMAC_STREAM_BUDGET), its category \
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category \
          budgets in the same ratio",
         own >> 20,
-        asked >> 20
+        asked >> 20,
+        if auto_16gb { "16 GB Mac auto-cap" } else { "WINMAC_STREAM_BUDGET" }
     );
 }
 
@@ -777,6 +794,29 @@ fn past_kept(mut idle: Vec<(std::time::Instant, usize)>, empty: usize, keep: usi
     idle.into_iter().map(|(_, step)| step).collect()
 }
 
+/// mac: whether freed CPU-half 64 KiB pages are reclaimed immediately via `madvise(MADV_FREE_REUSABLE)`
+/// on the background reaper thread (`WINMAC_PAGER_ADVISE_FREE`, on by default on Metal).
+fn advise_free_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("WINMAC_PAGER_ADVISE_FREE").as_deref() != Ok("0") && crate::metal::on();
+            if on {
+                tracing::info!("WINMAC_PAGER_ADVISE_FREE=1: freed CPU-half 64 KiB pager pages reclaim via MADV_FREE_REUSABLE");
+            }
+            on
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+static PENDING_ADVISE: AtomicUsize = AtomicUsize::new(0);
+static ADVISED_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// mac: a step of the arena: its pages handed out (or resting), whether it
 /// is committed, and since when it has had none handed out.
 #[derive(Clone, Copy, Default)]
@@ -810,6 +850,9 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
+    /// Freed CPU-half blocks held off the buddy free-list until the background
+    /// reaper marks their 64 KiB pages `MADV_FREE_REUSABLE` off-lock.
+    pending_advise: Vec<(u32, usize, u32)>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -856,6 +899,7 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            pending_advise: Vec::new(),
             counted: 0,
         }
     }
@@ -863,8 +907,19 @@ impl State {
     /// A block of 2^`order` pages of the half (the GPU's or the CPU's): the
     /// lowest free one that fits.
     fn take(&mut self, order: usize, gpu: bool) -> Option<u32> {
-        let at = self.buddy[usize::from(gpu)].take(order)?;
-        Some(if gpu { at + self.half } else { at })
+        if let Some(at) = self.buddy[usize::from(gpu)].take(order) {
+            return Some(if gpu { at + self.half } else { at });
+        }
+        if !gpu && !self.pending_advise.is_empty() {
+            let drained = std::mem::take(&mut self.pending_advise);
+            PENDING_ADVISE.store(0, Relaxed);
+            for (page, ord, committed) in drained {
+                self.decommit(page, committed);
+                self.free(page, ord);
+            }
+            return self.buddy[0].take(order);
+        }
+        None
     }
 
     /// The block at `page` goes back to its half's free ones.
@@ -899,6 +954,58 @@ impl State {
         in_flight(base + page as usize * PAGE, PAGE << order)
     }
 
+    /// Either quarantines a freed CPU-half block for off-lock `MADV_FREE_REUSABLE`
+    /// reclamation, or returns it immediately to the buddy allocator.
+    fn release_or_advise(&mut self, page: u32, order: usize, committed: u32) {
+        if page < self.half && committed > 0 && advise_free_enabled() {
+            self.pending_advise.push((page, order, committed));
+            PENDING_ADVISE.fetch_add(1, Relaxed);
+        } else {
+            self.decommit(page, committed);
+            self.free(page, order);
+        }
+    }
+
+    /// Takes all quarantined CPU-half blocks and collects the sub-step 64 KiB
+    /// ranges whose 32 MiB steps have never been handed to GPU work.
+    fn collect_advise(&mut self) -> (Vec<(u32, usize, u32)>, Vec<(u64, u64)>) {
+        let items = std::mem::take(&mut self.pending_advise);
+        PENDING_ADVISE.store(0, Relaxed);
+        let mut ranges = Vec::with_capacity(items.len());
+        for &(page, _order, committed) in &items {
+            if page >= self.half || committed == 0 {
+                continue;
+            }
+            let mut gpu_touched = false;
+            for (step, _) in Self::steps_of(page, committed) {
+                let s = &self.steps[step];
+                if !s.committed || s.decommitting {
+                    gpu_touched = true;
+                    break;
+                }
+                #[cfg(windows)]
+                if !crate::metal::memory::step_waits(self.step_range(step).0) {
+                    gpu_touched = true;
+                    break;
+                }
+            }
+            if !gpu_touched {
+                ranges.push((self.address(page) as u64, (committed as usize * PAGE) as u64));
+            }
+        }
+        (items, ranges)
+    }
+
+    /// Returns quarantined CPU-half blocks to the buddy free-list after off-lock `madvise`.
+    fn finish_advise(&mut self, items: Vec<(u32, usize, u32)>) -> bool {
+        let any = !items.is_empty();
+        for (page, order, committed) in items {
+            self.decommit(page, committed);
+            self.free(page, order);
+        }
+        any
+    }
+
     /// A block nothing holds any more, its first `committed` pages
     /// committed, goes back to the free ones and its pages to the system,
     /// unless a storage read still writes it: then it rests as it is.
@@ -907,8 +1014,7 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
-            self.free(page, order);
+            self.release_or_advise(page, order, committed);
         }
     }
 
@@ -925,8 +1031,7 @@ impl State {
         });
         self.resting = resting;
         for (page, order, committed) in done {
-            self.decommit(page, committed);
-            self.free(page, order);
+            self.release_or_advise(page, order, committed);
         }
     }
 
@@ -1897,7 +2002,7 @@ pub(crate) fn line(frames: f64) {
          count, {:.1} MB by the title's (g_mem_stream_pool_used, budget {:.1} MB); the arena's steps of 32 MiB \
          committed now: {} of the CPU's half ({} of them empty, {} resident because GPU work was handed them), {} of the \
          GPU's half ({} empty), {:.0} MB in all; \
-         since the last line {} steps committed and {} given back, {:.1} ms in the system's and the bridge's calls; \
+         since the last line {} steps committed and {} given back, {:.1} MB advised reusable, {:.1} ms in the system's and the bridge's calls; \
          broken invariants since the start {}",
         c[BLOCKS_CPU],
         c[BLOCKS_GPU],
@@ -1928,6 +2033,7 @@ pub(crate) fn line(frames: f64) {
         mb(COMMITTED.load(Relaxed)),
         n[COMMITS],
         n[DECOMMITS],
+        mb(ADVISED_BYTES.swap(0, Relaxed)),
         n[SYSTEM_NS] as f64 / 1e6,
         BREACHES.load(Relaxed),
     );
@@ -2037,7 +2143,25 @@ static IDLE_STEPS: AtomicUsize = AtomicUsize::new(0);
 /// ([`line`]).
 fn reaper() {
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if PENDING_ADVISE.load(Relaxed) > 0 {
+            let drained = state().as_mut().map(|s| s.collect_advise());
+            if let Some((items, ranges)) = drained {
+                #[cfg(windows)]
+                if !ranges.is_empty()
+                    && let Some(m) = crate::metal::metal()
+                {
+                    let reclaimed = m.advise_free(&ranges);
+                    ADVISED_BYTES.fetch_add(reclaimed, Relaxed);
+                }
+                #[cfg(not(windows))]
+                let _ = ranges;
+                let any = state().as_mut().is_some_and(|s| s.finish_advise(items));
+                if any {
+                    notify_freed(true, FreedSlots::default());
+                }
+            }
+        }
         if IDLE_STEPS.load(Relaxed) == 0 {
             HELD_STEPS.store(0, Relaxed);
             continue;

@@ -801,6 +801,15 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vcnt) == KERN_SUCCESS) {
             u64 bytes = vm.phys_footprint ? (u64)vm.phys_footprint : (u64)vm.resident_size;
             disp_ram_gb = (double)bytes / 1073741824.0;
+            static u64 last_foot_log = 0;
+            if (last_foot_log == 0 || now - last_foot_log >= 60000000000ull) {
+                last_foot_log = now;
+                fprintf(stderr, "winmac_metal: process memory (60 s): phys_footprint %.2f GiB, reusable %.2f GiB, compressed %.2f GiB, resident %.2f GiB\n",
+                        (double)bytes / 1073741824.0,
+                        (double)vm.reusable / 1073741824.0,
+                        (double)vm.compressed / 1073741824.0,
+                        (double)vm.resident_size / 1073741824.0);
+            }
         }
         int thermal = hud_read_thermal_level();
         if (thermal >= 0 && thermal != disp_thermal) {
