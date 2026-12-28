@@ -534,6 +534,18 @@ pub extern "C" fn winmac_overlay_submit(
     winmac_gpu::mod_overlay::submit(w, h, vtx, vtx_count, idx, idx_count, cmds, cmd_count)
 }
 
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn winmac_input_set_mod_block(flags: u32, vk_mask: *const u64, pad_hold: u32) {
+    // SAFETY: Caller passes either null or a valid 4-element `uint64_t` bitmap.
+    let mask = if vk_mask.is_null() {
+        None
+    } else {
+        Some(unsafe { *(vk_mask as *const [u64; 4]) })
+    };
+    winmac_hle::modules::gameinput::set_mod_block(flags, mask, pad_hold);
+}
+
 #[cfg(all(test, windows, target_env = "gnu", target_abi = "llvm", feature = "mimalloc"))]
 mod mimalloc_start_tests {
     unsafe extern "C" {

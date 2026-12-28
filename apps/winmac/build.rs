@@ -52,6 +52,7 @@ fn export_mod_overlay() {
         "winmac_overlay_create_texture",
         "winmac_overlay_destroy_texture",
         "winmac_overlay_submit",
+        "winmac_input_set_mod_block",
     ];
     if env == "msvc" {
         for s in syms {

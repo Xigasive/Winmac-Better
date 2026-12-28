@@ -956,9 +956,214 @@ unsafe impl Sync for Hub {}
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// Microseconds, the clock of every timestamp we hand out.
+/// Microseconds, the clock of every timestamp we hand out (starts at 1 so 0 means unset).
 fn now() -> u64 {
-    START.elapsed().as_micros() as u64
+    START.elapsed().as_micros().max(1) as u64
+}
+
+/// Native mod input blocking bridge (`winmac_input_set_mod_block`).
+///
+/// Loaded mods call `winmac_input_set_mod_block` each tick to keep menu keys,
+/// mouse clicks, or controller buttons from leaking into the game without
+/// inline-hooking `user32.dll` or `xinput1_4.dll` (which are ARM64EC images
+/// under Native ARM64 Wine). Blocks auto-expire after 500 ms so input can
+/// never get stuck if a mod unloads or stops ticking.
+pub fn set_mod_block(flags: u32, vk_mask: Option<[u64; 4]>, pad_hold: u32) {
+    mod_block::set(flags, vk_mask, pad_hold);
+}
+
+mod mod_block {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    const BLOCK_KEYBOARD: u32 = 1;
+    const BLOCK_PAD_NAV: u32 = 2;
+    const BLOCK_MOUSE: u32 = 4;
+    const BLOCK_MOUSE_POINTER: u32 = 8;
+
+    const PADMASK_LT: u32 = 1 << 16;
+    const PADMASK_RT: u32 = 1 << 17;
+    const PADMASK_LEFT_STICK: u32 = 1 << 18;
+    const PADMASK_RIGHT_STICK: u32 = 1 << 19;
+
+    const PAD_NAV_BITS: u32 = UP | DOWN | LEFT | RIGHT | A | B;
+    const EXPIRY_US: u64 = 500_000;
+
+    static FLAGS: AtomicU32 = AtomicU32::new(0);
+    static VK: [AtomicU64; 4] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    static PAD_HOLD: AtomicU32 = AtomicU32::new(0);
+    static AT_US: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn set(flags: u32, vk_mask: Option<[u64; 4]>, pad_hold: u32) {
+        let mask = vk_mask.unwrap_or([0; 4]);
+        for (slot, bits) in VK.iter().zip(mask) {
+            slot.store(bits, Ordering::Relaxed);
+        }
+        PAD_HOLD.store(pad_hold, Ordering::Relaxed);
+        FLAGS.store(flags, Ordering::Relaxed);
+        let active = flags != 0 || pad_hold != 0 || mask.iter().any(|&w| w != 0);
+        AT_US.store(if active { now() } else { 0 }, Ordering::Release);
+    }
+
+    fn active_at(current_us: u64) -> bool {
+        let at = AT_US.load(Ordering::Acquire);
+        at != 0 && current_us.saturating_sub(at) < EXPIRY_US
+    }
+
+    pub(super) fn mouse_blocked() -> bool {
+        active_at(now()) && (FLAGS.load(Ordering::Relaxed) & (BLOCK_MOUSE | BLOCK_MOUSE_POINTER)) != 0
+    }
+
+    pub(super) fn pointer_blocked() -> bool {
+        active_at(now()) && (FLAGS.load(Ordering::Relaxed) & BLOCK_MOUSE_POINTER) != 0
+    }
+
+    /// Maps standard XInput `wButtons` bits (lower 16 bits, excluding Start/MENU)
+    /// into WinMac's GameInput button mask.
+    fn xinput_to_gameinput(xmask: u32) -> u32 {
+        const MAP: [(u32, u32); 13] = [
+            (0x0001, UP),
+            (0x0002, DOWN),
+            (0x0004, LEFT),
+            (0x0008, RIGHT),
+            (0x0020, VIEW),
+            (0x0040, LEFT_STICK),
+            (0x0080, RIGHT_STICK),
+            (0x0100, LEFT_SHOULDER),
+            (0x0200, RIGHT_SHOULDER),
+            (0x1000, A),
+            (0x2000, B),
+            (0x4000, X),
+            (0x8000, Y),
+        ];
+        MAP.iter()
+            .filter(|(xi, _)| xmask & xi != 0)
+            .fold(0, |acc, (_, gi)| acc | gi)
+    }
+
+    pub(super) fn apply(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>, mouse: &mut PadState) {
+        apply_at(now(), pads, keys, mouse);
+    }
+
+    pub(super) fn apply_at(
+        current_us: u64,
+        pads: &mut [Option<PadState>; PADS],
+        keys: &mut Vec<KeyState>,
+        mouse: &mut PadState,
+    ) {
+        if !active_at(current_us) {
+            return;
+        }
+        let flags = FLAGS.load(Ordering::Relaxed);
+        let pad_hold = PAD_HOLD.load(Ordering::Relaxed);
+
+        if flags & BLOCK_KEYBOARD != 0 {
+            keys.clear();
+        } else {
+            let vk = [
+                VK[0].load(Ordering::Relaxed),
+                VK[1].load(Ordering::Relaxed),
+                VK[2].load(Ordering::Relaxed),
+                VK[3].load(Ordering::Relaxed),
+            ];
+            if (vk[0] | vk[1] | vk[2] | vk[3]) != 0 {
+                keys.retain(|k| {
+                    let code = k.virtual_key as usize;
+                    ((vk[code >> 6] >> (code & 63)) & 1) == 0
+                });
+            }
+        }
+
+        let mut pad_clear = if flags & BLOCK_PAD_NAV != 0 { PAD_NAV_BITS } else { 0 };
+        pad_clear |= xinput_to_gameinput(pad_hold);
+        let clear_axes = pad_hold & (PADMASK_LT | PADMASK_RT | PADMASK_LEFT_STICK | PADMASK_RIGHT_STICK);
+        if pad_clear != 0 || clear_axes != 0 {
+            for pad in pads.iter_mut().flatten() {
+                pad.buttons &= !pad_clear;
+                if clear_axes & PADMASK_LT != 0 {
+                    pad.left_trigger = 0.0;
+                }
+                if clear_axes & PADMASK_RT != 0 {
+                    pad.right_trigger = 0.0;
+                }
+                if clear_axes & PADMASK_LEFT_STICK != 0 {
+                    pad.left_x = 0.0;
+                    pad.left_y = 0.0;
+                }
+                if clear_axes & PADMASK_RIGHT_STICK != 0 {
+                    pad.right_x = 0.0;
+                    pad.right_y = 0.0;
+                }
+            }
+        }
+
+        if flags & (BLOCK_MOUSE | BLOCK_MOUSE_POINTER) != 0 {
+            mouse.buttons = 0;
+            mouse.left_trigger = 0.0;
+            mouse.right_trigger = 0.0;
+            if flags & BLOCK_MOUSE_POINTER != 0 {
+                mouse.right_x = 0.0;
+                mouse.right_y = 0.0;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn key(vk: u8) -> KeyState {
+            KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false }
+        }
+
+        #[test]
+        fn mod_block_filters_keys_pad_nav_and_mouse_and_expires() {
+            let mut vk_mask = [0u64; 4];
+            for code in [0x0Dusize, 0x26, 0x28, 0x73] {
+                vk_mask[code >> 6] |= 1u64 << (code & 63);
+            }
+            set(BLOCK_PAD_NAV | BLOCK_MOUSE, Some(vk_mask), 0);
+
+            let mut pads: [Option<PadState>; PADS] = [
+                Some(PadState {
+                    buttons: UP | A | B | Y | MENU,
+                    left_trigger: 0.8,
+                    right_trigger: 0.5,
+                    left_x: 0.4,
+                    left_y: -0.3,
+                    right_x: 0.2,
+                    right_y: 0.1,
+                }),
+                None,
+                None,
+                None,
+            ];
+            let mut keys = vec![key(b'W'), key(0x0D), key(0x26), key(0x73)];
+            let mut mouse = PadState { buttons: X, right_trigger: 1.0, right_x: 0.5, ..Default::default() };
+
+            apply(&mut pads, &mut keys, &mut mouse);
+            assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![b'W']);
+            assert_eq!(pads[0].unwrap().buttons, Y | MENU);
+            assert_eq!(mouse.buttons, 0);
+            assert_eq!(mouse.right_trigger, 0.0);
+
+            // Past 500 ms expiry: nothing is blocked even without an explicit clear.
+            let expired_us = AT_US.load(Ordering::Acquire).saturating_add(EXPIRY_US + 1);
+            let mut keys2 = vec![key(0x0D)];
+            let mut pads2: [Option<PadState>; PADS] = [Some(PadState { buttons: A, ..Default::default() }), None, None, None];
+            let mut mouse2 = PadState::default();
+            apply_at(expired_us, &mut pads2, &mut keys2, &mut mouse2);
+            assert_eq!(keys2.len(), 1);
+            assert_eq!(pads2[0].unwrap().buttons, A);
+
+            set(0, None, 0);
+        }
+    }
 }
 
 impl Hub {
@@ -1135,6 +1340,7 @@ impl Hub {
             }
             state.menu_release.filter(taken, connection, &mut pads, &mut keys, &mut mouse);
             if !taken {
+                mod_block::apply(&mut pads, &mut keys, &mut mouse);
                 if let Some(reloaded) = state.controls_watcher.poll() {
                     state.play.bindings = reloaded;
                 }
@@ -1313,15 +1519,19 @@ impl State {
             .iter()
             .partition(|k| script_keys.contains(&k.virtual_key));
         let mut down: Vec<u8> = host.iter().map(|k| k.virtual_key).collect();
-        let buttons = MOUSE_HELD.load(Ordering::Relaxed);
-        down.extend(
-            [(1, 0x01), (2, 0x02), (4, 0x04), (8, 0x05), (16, 0x06)]
-                .into_iter()
-                .filter(|b| buttons & b.0 != 0)
-                .map(|b| b.1),
-        );
+        if !mod_block::mouse_blocked() {
+            let buttons = MOUSE_HELD.load(Ordering::Relaxed);
+            down.extend(
+                [(1, 0x01), (2, 0x02), (4, 0x04), (8, 0x05), (16, 0x06)]
+                    .into_iter()
+                    .filter(|b| buttons & b.0 != 0)
+                    .map(|b| b.1),
+            );
+        }
         let title = crate::modules::title_controls::look();
-        let (mut pad, look) = self.play.apply(mouse, &down, title, take_motion(), now);
+        let motion = take_motion();
+        let motion = if mod_block::pointer_blocked() { (0.0, 0.0) } else { motion };
+        let (mut pad, look) = self.play.apply(mouse, &down, title, motion, now);
         KEYBOARD_CONTEXT.store(look.context as u8, Ordering::Relaxed);
         #[cfg(windows)]
         {
