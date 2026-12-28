@@ -127,9 +127,8 @@ Contains code adapted from the following GPL-3.0-or-later projects:
 
 - vodka-macos (https://github.com/mathiash98/vodka-macos): mimalloc v3 low-commit
   purge tuning (`WINMAC_MIMALLOC_FAST_PURGE` in `apps/winmac/src/main.rs`).
-- Hayt (https://github.com/dartersfloss/hayt): Metal 4 TBDR adjacent render-pass
-  merging and `MTLStoreActionDontCare` lookahead (`WINMAC_MTL4_PASS_MERGE` and
-  `WINMAC_METAL_TBDR_DONTCARE` in `tools/metal/bridge/mtl4-cmd-state.h` and
-  `tools/metal/bridge/mtl4-cmd-submit.h`).
+- Silica (https://github.com/Silica01/Silica): custom Metal 4 compute frame
+  interpolator (`tools/metal/bridge/fg-edge.h`, `tools/metal/bridge/fg-own.h`,
+  and integration in `tools/macos/metal-bridge.sh` and `tools/metal/bridge/mtl4-fx.h`).
 - Florida Driving Sim (https://codeberg.org/RobinWithoutBatman/florida-driving-sim):
   `CmdChordGuard` (`WINMAC_INPUT_CMD_GUARD` in `crates/winmac-hle/src/modules/gameinput_mac.rs`).

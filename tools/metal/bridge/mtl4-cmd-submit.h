@@ -59,127 +59,9 @@ static void mtl4_dispatch_clamp_batch(
 
 #include "pass-scan.h"
 
-static void mtl4_canon_tex(id<MTLTexture> t, u64 level, u64 slice, void **root_out, u64 *lvl_out, u64 *slc_out)
+static MTL4RenderPassDescriptor *mtl4_new_render_pass_desc(
+    const u64 *o, BOOL reopen_load, BOOL will_split) API_AVAILABLE(macos(26.0))
 {
-    while (t && t.parentTexture) {
-        level += t.parentRelativeLevel;
-        slice += t.parentRelativeSlice;
-        t = t.parentTexture;
-    }
-    *root_out = (__bridge void *)t;
-    *lvl_out = level;
-    *slc_out = slice;
-}
-
-// Whether two adjacent K_PASS descriptors share identical target textures/slices/size
-// and the second pass does not clear any attachment (absorbing empty clear + draw pairs).
-static int mtl4_passes_compatible(const u64 *a, const u64 *b)
-{
-    return pass_same_targets(a, b) && !pass_clears(b);
-}
-
-static int mtl4_barrier_allows_pass_merge(u64 l, const u64 *bo)
-{
-    if (l != 2) return 0;
-    u64 bf = bo[0];
-    return !(bf & (1ULL << 9)) && !((bf & 8ULL) && (bf & 128ULL));
-}
-
-// Scans up to 64 commands after `from_after_endpass` to find render-pass attachments
-// whose stored contents are immediately overwritten (LoadActionClear/DontCare) before
-// any draw or compute pass can read them, returning a bitmask (bits 0..7 color, 8 depth, 9 stencil).
-static uint32_t mtl4_lookahead_pass_store(const u64 *o, const u64 *w, u64 from_after_endpass, u64 words)
-{
-    struct {
-        void *root;
-        u64 level;
-        u64 slice;
-        u64 layers;
-    } att[10];
-    u64 layers = o[51] > 1 ? o[51] : 1;
-    uint32_t live_mask = 0, dc_mask = 0;
-    for (int i = 0; i < 8; i++) {
-        const u64 *c = o + 5 * i;
-        if (!c[0] || ((c[2] >> 8) & 0xff) % 2 != 0) continue;
-        __unsafe_unretained id<MTLTexture> t = OBJ(c[0]);
-        mtl4_canon_tex(t, c[1] & 0xffffull, (c[1] >> 16) & 0xffffull, &att[i].root, &att[i].level, &att[i].slice);
-        att[i].layers = layers;
-        live_mask |= (1u << i);
-    }
-    if (o[40] && ((o[42] >> 8) & 0xff) % 2 == 0) {
-        __unsafe_unretained id<MTLTexture> t = OBJ(o[40]);
-        mtl4_canon_tex(t, o[41] & 0xffffull, (o[41] >> 16) & 0xffffull, &att[8].root, &att[8].level, &att[8].slice);
-        att[8].layers = layers;
-        live_mask |= (1u << 8);
-    }
-    if (o[44] && ((o[46] >> 8) & 0xff) % 2 == 0) {
-        __unsafe_unretained id<MTLTexture> t = OBJ(o[44]);
-        mtl4_canon_tex(t, o[45] & 0xffffull, (o[45] >> 16) & 0xffffull, &att[9].root, &att[9].level, &att[9].slice);
-        att[9].layers = layers;
-        live_mask |= (1u << 9);
-    }
-    if (!live_mask) return 0;
-
-    u64 steps = 0;
-    for (u64 i = from_after_endpass; i < words && live_mask && steps < 64; steps++) {
-        u64 h = w[i], k = h & 0xffffull, l = (h >> 16) & 0xffffull;
-        if (!l || l > words - i) break;
-        const u64 *co = w + i + 1;
-        if (k == K_END_PASS || k == K_BARRIER) {
-            i += l;
-            continue;
-        }
-        if (k == K_PASS && l == 53) {
-            const u64 *o2 = co;
-            u64 layers2 = o2[51] > 1 ? o2[51] : 1;
-            for (int b = 0; b < 10; b++) {
-                if (!(live_mask & (1u << b))) continue;
-                int lo = (b < 8) ? 0 : b;
-                int hi = (b < 8) ? 8 : (b + 1);
-                for (int j = lo; j < hi; j++) {
-                    const u64 *a2 = (j < 8) ? (o2 + 5 * j) : (j == 8 ? (o2 + 40) : (o2 + 44));
-                    if (!a2[0]) continue;
-                    __unsafe_unretained id<MTLTexture> t2 = OBJ(a2[0]);
-                    void *r2 = NULL; u64 l2 = 0, s2 = 0;
-                    mtl4_canon_tex(t2, a2[1] & 0xffffull, (a2[1] >> 16) & 0xffffull, &r2, &l2, &s2);
-                    if (r2 == att[b].root && l2 == att[b].level
-                        && s2 < att[b].slice + att[b].layers && att[b].slice < s2 + layers2) {
-                        if (s2 <= att[b].slice && s2 + layers2 >= att[b].slice + att[b].layers) {
-                            u64 load2 = (a2[2] & 0xffull) % 3;
-                            if (load2 == 1 || load2 == 2) dc_mask |= (1u << b);
-                        }
-                        live_mask &= ~(1u << b);
-                        break;
-                    }
-                }
-            }
-            int has_draw = 0;
-            u64 j = i + l;
-            while (j < words) {
-                u64 jh = w[j], jk = jh & 0xffffull, jl = (jh >> 16) & 0xffffull;
-                if (!jl || jl > words - j) { has_draw = 1; break; }
-                if (jk == K_END_PASS) { j += jl; break; }
-                if (jk == K_PASS) { has_draw = 1; break; }
-                if (jk == K_DRAW || jk == K_DRAW_INDEXED || jk == K_DRAW_MESH || jk == K_DRAW_GEOMETRY
-                    || jk == K_INDIRECT || jk == K_CLEAR_RECT) {
-                    has_draw = 1;
-                }
-                j += jl;
-            }
-            if (has_draw) break;
-            i = j;
-            continue;
-        }
-        break;
-    }
-    return dc_mask;
-}
-
-static MTL4RenderPassDescriptor *mtl4_new_render_pass_desc_ext(
-    const u64 *o, BOOL reopen_load, BOOL will_split,
-    const u64 *store_src, uint32_t dc_mask) API_AVAILABLE(macos(26.0))
-{
-    if (!store_src) store_src = o;
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
     static const MTLLoadAction loads[3] = { MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare };
     static const MTLStoreAction stores[2] = { MTLStoreActionStore, MTLStoreActionDontCare };
@@ -193,10 +75,7 @@ static MTL4RenderPassDescriptor *mtl4_new_render_pass_desc_ext(
         if (ct.textureType == MTLTextureType3D) d.depthPlane = (c[1] >> 16) & 0xffff;
         else d.slice = (c[1] >> 16) & 0xffff;
         d.loadAction = reopen_load ? MTLLoadActionLoad : loads[(c[2] & 0xff) % 3];
-        MTLStoreAction sa = will_split ? MTLStoreActionStore
-            : ((dc_mask & (1u << i)) ? MTLStoreActionDontCare : stores[((store_src[5 * i + 2] >> 8) & 0xff) % 2]);
-        d.storeAction = sa;
-        if (!will_split && (dc_mask & (1u << i))) atomic_fetch_add(&tbdr_dc_color, 1);
+        d.storeAction = will_split ? MTLStoreActionStore : stores[((c[2] >> 8) & 0xff) % 2];
         d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32),
                                          as_float(c[4]), as_float(c[4] >> 32));
     }
@@ -207,10 +86,7 @@ static MTL4RenderPassDescriptor *mtl4_new_render_pass_desc_ext(
         da.level = dp[1] & 0xffff;
         da.slice = (dp[1] >> 16) & 0xffff;
         da.loadAction = reopen_load ? MTLLoadActionLoad : loads[(dp[2] & 0xff) % 3];
-        MTLStoreAction sa = will_split ? MTLStoreActionStore
-            : ((dc_mask & (1u << 8)) ? MTLStoreActionDontCare : stores[((store_src[42] >> 8) & 0xff) % 2]);
-        da.storeAction = sa;
-        if (!will_split && (dc_mask & (1u << 8))) atomic_fetch_add(&tbdr_dc_depth, 1);
+        da.storeAction = will_split ? MTLStoreActionStore : stores[((dp[2] >> 8) & 0xff) % 2];
         double cd = as_float(dp[3]);
         if (da.loadAction == MTLLoadActionClear
             && da.texture.pixelFormat == MTLPixelFormatDepth16Unorm
@@ -221,16 +97,13 @@ static MTL4RenderPassDescriptor *mtl4_new_render_pass_desc_ext(
         da.clearDepth = cd;
     }
     if (st[0]) {
-        __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa_d = pass.stencilAttachment;
-        sa_d.texture = OBJ(st[0]);
-        sa_d.level = st[1] & 0xffff;
-        sa_d.slice = (st[1] >> 16) & 0xffff;
-        sa_d.loadAction = reopen_load ? MTLLoadActionLoad : loads[(st[2] & 0xff) % 3];
-        MTLStoreAction sa = will_split ? MTLStoreActionStore
-            : ((dc_mask & (1u << 9)) ? MTLStoreActionDontCare : stores[((store_src[46] >> 8) & 0xff) % 2]);
-        sa_d.storeAction = sa;
-        if (!will_split && (dc_mask & (1u << 9))) atomic_fetch_add(&tbdr_dc_depth, 1);
-        sa_d.clearStencil = (uint32_t)st[3];
+        __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa = pass.stencilAttachment;
+        sa.texture = OBJ(st[0]);
+        sa.level = st[1] & 0xffff;
+        sa.slice = (st[1] >> 16) & 0xffff;
+        sa.loadAction = reopen_load ? MTLLoadActionLoad : loads[(st[2] & 0xff) % 3];
+        sa.storeAction = will_split ? MTLStoreActionStore : stores[((st[2] >> 8) & 0xff) % 2];
+        sa.clearStencil = (uint32_t)st[3];
     }
     pass.renderTargetWidth = (NSUInteger)o[48];
     pass.renderTargetHeight = (NSUInteger)o[49];
@@ -241,17 +114,13 @@ static MTL4RenderPassDescriptor *mtl4_new_render_pass_desc_ext(
 
 static id mtl4_make_pass(const u64 *o, u64 flags) API_AVAILABLE(macos(26.0))
 {
-    return mtl4_new_render_pass_desc_ext(o, (flags & 1) != 0, (flags & 2) != 0, o, 0);
+    return mtl4_new_render_pass_desc(o, (flags & 1) != 0, (flags & 2) != 0);
 }
 
 static MTL4RenderPassDescriptor *mtl4_make_render_pass_desc(
-    const u64 *o, BOOL reopen_load, BOOL will_split,
-    const u64 *store_src, uint32_t dc_mask) API_AVAILABLE(macos(26.0))
+    const u64 *o, BOOL reopen_load, BOOL will_split) API_AVAILABLE(macos(26.0))
 {
-    if ((!store_src || store_src == o) && dc_mask == 0) {
-        return pass_reuse(o, (reopen_load ? 1 : 0) | (will_split ? 2 : 0), mtl4_make_pass);
-    }
-    return mtl4_new_render_pass_desc_ext(o, reopen_load, will_split, store_src, dc_mask);
+    return pass_reuse(o, (reopen_load ? 1 : 0) | (will_split ? 2 : 0), mtl4_make_pass);
 }
 
 static int mtl4_shadow_encode(
@@ -336,9 +205,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int rt_overlap = rt_overlap_on();
         const int blit_coal = mtl4_blit_coalesce_mode();
         const int tbdr_pipe = mtl4_tbdr_pipe_on();
-        const int pass_merge = mtl4_pass_merge_on();
-        const int tbdr_dontcare = mtl4_tbdr_dontcare_on();
-        if (pass_merge || tbdr_dontcare) mtl4_tbdr_report(now_ns());
         const int mesh_war = mtl4_mesh_war_mode();
         const MTL4VisibilityOptions alias_vis = mtl4_alias_on() ? MTL4VisibilityOptionResourceAlias : 0;
         const int rt_split = mtl4_rt_split_n();
@@ -599,10 +465,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const u64 *cur_begin = NULL, *prev_begin = NULL;
         const u64 *depth_gather = NULL;
         int adj = 0, adj_bar = 0;
-        u64 merged_passes_remaining = 0;
-        int in_merged_gap = 0;
-        const u64 *merged_final_o = NULL;
-        uint32_t merged_final_dc = 0;
         struct rt_write_run rt_run = {0};
         u64 indirect_seen = 0;
         int ok = 1;
@@ -653,7 +515,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             gt_n++; gt_cur = NULL; \
         } \
         render_dirty = 0; rect_expanded_next = 0; r_draws = 0; pass_w = 0; pass_h = 0; \
-        merged_passes_remaining = 0; in_merged_gap = 0; merged_final_o = NULL; merged_final_dc = 0; \
         cur_begin = NULL; M4_RESET_R(); \
     } \
 } while (0)
@@ -959,12 +820,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_BARRIER: {
                 if (len != 1 && len != 2) { ok = 0; break; }
-                if (in_merged_gap) {
-                    if (mtl4_barrier_allows_pass_merge(len, o)) break;
-                    in_merged_gap = 0;
-                    merged_passes_remaining = 0;
-                    M4_END_R4();
-                }
                 u64 bflags = (len == 2) ? o[0] : (0x0fULL | (0x0fULL << 4) | (1ULL << 8));
                 if (chains && ce4) bflags = barrier_chains(bflags);
                 MTLStages b_ce = 0, a_ce = 0;
@@ -1041,10 +896,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 gt_n++; gt_cur = NULL;
                             }
                             BOOL more_splits = mtl4_pass_has_inpass_split(w, peek, a->words) ? YES : NO;
-                            MTL4RenderPassDescriptor *reopen = mtl4_make_render_pass_desc(
-                                saved_begin, YES, more_splits,
-                                merged_final_o ? merged_final_o : saved_begin,
-                                more_splits ? 0 : merged_final_dc);
+                            MTL4RenderPassDescriptor *reopen = mtl4_make_render_pass_desc(saved_begin, YES, more_splits);
                             if (gt4_heap && gt_n < GT_MAX) {
                                 [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                                 gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
@@ -1487,14 +1339,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             case K_PASS: {
                 if (len != 53) { ok = 0; break; }
                 const unsigned pass_has = pass_scan_has(&pass_scan, pass_no++);
-                if (in_merged_gap && r4) {
-                    in_merged_gap = 0;
-                    merged_passes_remaining--;
-                    cur_begin = o;
-                    atomic_fetch_add(&tbdr_pass_merged, 1);
-                    if (profile_cpu) atomic_fetch_add(&bp_passes, 1);
-                    break;
-                }
                 if (profile_cpu) {
                     atomic_fetch_add(&bp_passes, 1);
                     if (adj) {
@@ -1857,84 +1701,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 M4_END_CE4();
                 BOOL will_split = (pass_has & PASS_UNKNOWN) ? mtl4_pass_has_inpass_split(w, at + len, a->words) != 0
                                                             : (pass_has & PASS_SPLITS) != 0;
-                u64 pass1_after_end = a->words;
-                u64 scan_ind = indirect_seen;
-                if (pass_merge || tbdr_dontcare) {
-                    for (u64 pi = at + len; pi < a->words;) {
-                        u64 ph = w[pi], pk = ph & 0xffffull, pl = (ph >> 16) & 0xffffull;
-                        if (!pl || pl > a->words - pi) break;
-                        if (pk == K_END_PASS) { pass1_after_end = pi + pl; break; }
-                        if (pk == K_PASS) { pass1_after_end = pi; break; }
-                        if (pk == K_INDIRECT && pl == 17) scan_ind++;
-                        pi += pl;
-                    }
-                }
-                u64 chain_extra = 0, last_after_end = pass1_after_end;
-                const u64 *last_pass_o = o;
-                if (pass_merge && !gt_split && !will_split && pass1_after_end < a->words) {
-                    u64 cur_pos = pass1_after_end;
-                    while (cur_pos < a->words) {
-                        u64 tmp_pos = cur_pos;
-                        while (tmp_pos < a->words && (w[tmp_pos] & 0xffffull) == K_BARRIER) {
-                            u64 bh = w[tmp_pos], bl = (bh >> 16) & 0xffffull;
-                            if (!bl || bl > a->words - tmp_pos || !mtl4_barrier_allows_pass_merge(bl, w + tmp_pos + 1)) {
-                                tmp_pos = a->words;
-                                break;
-                            }
-                            tmp_pos += bl;
-                        }
-                        if (tmp_pos >= a->words) break;
-                        u64 nh = w[tmp_pos], nk = nh & 0xffffull, nl = (nh >> 16) & 0xffffull;
-                        if (nk != K_PASS || nl != 53 || tmp_pos + nl > a->words) break;
-                        const u64 *o2 = w + tmp_pos + 1;
-                        if (!mtl4_passes_compatible(o, o2)) break;
-                        // Never absorb a pass that needs FG pre-pass snapshots or HDR HUD dim.
-                        if (fg_ui_split_enabled && mfx_fg_enabled
-                            && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
-                                || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))) {
-                            u64 cph2 = fg_composite_pipeline(o2, w, tmp_pos + nl, a->words);
-                            if (cph2 && objc_getAssociatedObject(OBJ(cph2), &fg_composite_tag) && o2[0]) break;
-                        }
-                        if (fg_project_enabled && fg_scene_pass(o2, w, tmp_pos + nl, a->words)) {
-                            fg_scene_layer = nil;
-                            break;
-                        }
-                        if (hdr_hud_pass(o2, w, tmp_pos + nl, a->words)) break;
-                        {
-                            struct fg_pass_targets *ow2 = NULL;
-                            if (fg_pass_will_overwrite(o2, &ow2) && ow2) break;
-                        }
-                        int body_ok = 1;
-                        u64 o2_after = a->words, o2_ind = scan_ind;
-                        for (u64 pi = tmp_pos + nl; pi < a->words;) {
-                            u64 ph = w[pi], pk = ph & 0xffffull, pl = (ph >> 16) & 0xffffull;
-                            if (!pl || pl > a->words - pi) { body_ok = 0; break; }
-                            if (pk == K_END_PASS) { o2_after = pi + pl; break; }
-                            if (pk == K_PASS) { o2_after = pi; break; }
-                            if (pk == K_EXPAND_RECTS_INDIRECT) { body_ok = 0; break; }
-                            if (pk == K_INDIRECT && pl == 17) {
-                                if (w[pi + 1] == 2 || !clamped_at || !clamped_at[o2_ind]) { body_ok = 0; break; }
-                                o2_ind++;
-                            }
-                            pi += pl;
-                        }
-                        if (!body_ok) break;
-                        if (mtl4_pass_has_inpass_split(w, tmp_pos + nl, a->words)) break;
-                        chain_extra++;
-                        last_pass_o = o2;
-                        last_after_end = o2_after;
-                        scan_ind = o2_ind;
-                        cur_pos = o2_after;
-                    }
-                }
-                uint32_t dc_mask = (tbdr_dontcare && !will_split && last_after_end <= a->words)
-                    ? mtl4_lookahead_pass_store(last_pass_o, w, last_after_end, a->words)
-                    : 0;
-                MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split, last_pass_o, dc_mask);
-                merged_passes_remaining = chain_extra;
-                in_merged_gap = 0;
-                merged_final_o = last_pass_o;
-                merged_final_dc = dc_mask;
+                MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split);
                 const uint32_t survey = tile_survey() ? tile_kind(o, w, at + len, a->words) : 0;
                 tile_set(rpd4, survey ? survey & 3 : tile_kinds_side(o, w, at + len, a->words));
                 if (gt4_heap && gt_n < GT_MAX) {
@@ -1977,7 +1744,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 cur_begin = o;
                 r_draws = 0;
                 if (fg_pass_capture_enabled() && !fg_temporal_seen) {
-                    fg_pass_desc = will_split ? mtl4_make_render_pass_desc(o, NO, NO, last_pass_o, dc_mask) : rpd4;
+                    fg_pass_desc = will_split ? mtl4_make_render_pass_desc(o, NO, NO) : rpd4;
                     fg_pass_w = (NSUInteger)o[48];
                     fg_pass_h = (NSUInteger)o[49];
                     fg_pass_arr = o[51] > 1 ? (NSUInteger)o[51] : 1;
@@ -1987,13 +1754,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 break;
             }
             case K_END_PASS:
-                if (len > 1 && o[0]) mtl4_alias_due_render = mtl4_alias_due_pass = 1;
-                if (r4 && merged_passes_remaining > 0) {
-                    in_merged_gap = 1;
-                    break;
-                }
                 if (cur_begin) { prev_begin = cur_begin; adj = 1; }
                 M4_END_R4();
+                if (len > 1 && o[0]) mtl4_alias_due_render = mtl4_alias_due_pass = 1;
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !r4) { ok = 0; break; }

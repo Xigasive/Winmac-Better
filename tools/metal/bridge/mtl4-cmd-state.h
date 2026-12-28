@@ -84,53 +84,6 @@ static int mtl4_tbdr_pipe_on(void)
     return on;
 }
 
-// WINMAC_MTL4_PASS_MERGE (default on; 0 disables): merges adjacent compatible
-// Metal 4 render passes (including empty clear passes followed by draw passes)
-// into one TBDR encoder so Apple Silicon tile memory stays on-chip (adapted
-// from earlier GPL-3.0-or-later projects; see NOTICE).
-static _Atomic u64 tbdr_pass_merged, tbdr_dc_color, tbdr_dc_depth;
-
-static int mtl4_pass_merge_on(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("WINMAC_MTL4_PASS_MERGE");
-        on = (e && !strcmp(e, "0")) ? 0 : 1;
-        fprintf(stderr, "winmac_metal: Metal 4 TBDR pass merge %s (WINMAC_MTL4_PASS_MERGE)\n", on ? "on" : "off");
-    }
-    return on;
-}
-
-// WINMAC_METAL_TBDR_DONTCARE (default on; 0 disables): scans ahead after a
-// render pass and promotes attachments that are overwritten/cleared before any
-// read to MTLStoreActionDontCare, saving TBDR tile-to-DRAM store bandwidth
-// (adapted from earlier GPL-3.0-or-later projects; see NOTICE).
-static int mtl4_tbdr_dontcare_on(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("WINMAC_METAL_TBDR_DONTCARE");
-        on = (e && !strcmp(e, "0")) ? 0 : 1;
-        fprintf(stderr, "winmac_metal: Metal 4 TBDR DontCare lookahead %s (WINMAC_METAL_TBDR_DONTCARE)\n", on ? "on" : "off");
-    }
-    return on;
-}
-
-static void mtl4_tbdr_report(u64 now)
-{
-    static u64 last_ns = 0;
-    if (!last_ns) { last_ns = now; return; }
-    if (now - last_ns < 60000000000ull) return;
-    last_ns = now;
-    u64 m = atomic_exchange(&tbdr_pass_merged, 0);
-    u64 c = atomic_exchange(&tbdr_dc_color, 0);
-    u64 d = atomic_exchange(&tbdr_dc_depth, 0);
-    if (m || c || d) {
-        fprintf(stderr, "winmac_metal: TBDR opt (60 s): merged_passes=%llu dontcare_color=%llu dontcare_depth=%llu\n",
-                (unsigned long long)m, (unsigned long long)c, (unsigned long long)d);
-    }
-}
-
 // WINMAC_MTL4_EARLY_COMMIT=<ms> (off unless set): a submission that has been encoded for <ms> is committed in parts
 // (mtl4-cmd-submit.h). For Macs where the GPU waits for the submit thread; one the GPU holds back gains nothing.
 static _Atomic u64 mtl4_early_parts;

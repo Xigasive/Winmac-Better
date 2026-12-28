@@ -1370,6 +1370,34 @@ static void mfx_fg_init(void)
     dispatch_once(&once, ^{ mfx_fg_init_once(); });
 }
 
+#include "fg-edge.h"
+static int fg_edge_on = 1, fg_ride_on = 1;
+static id<MTLComputePipelineState> fg_ride_pso;
+static id<MTLBuffer> fg_ride_found;
+static id<MTLComputePipelineState> fo_edge_pipeline(void)
+{
+    static id<MTLComputePipelineState> pso;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("WINMAC_METALFX_FG_EDGE"), *r = getenv("WINMAC_METALFX_FG_RIDE");
+        fg_edge_on = !(e && !strcmp(e, "0"));
+        fg_ride_on = !(r && !strcmp(r, "0"));
+        if (!fg_edge_on && !fg_ride_on) return;
+        NSError *err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:fg_edge_src options:nil error:&err];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"fg_edge"], ride = [lib newFunctionWithName:@"fg_ride"];
+        fg_ride_pso = ride ? [device newComputePipelineStateWithFunction:ride error:&err] : nil;
+        if (fg_ride_pso.maxTotalThreadsPerThreadgroup < FG_RIDE_THREADS) fg_ride_on = 0;
+        fg_ride_found = [device newBufferWithLength:32 options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+        if (fg_ride_found) make_resident(fg_ride_found);
+        if (fn && fg_ride_pso && fg_ride_found) pso = [device newComputePipelineStateWithFunction:fn error:&err];
+        fprintf(stderr, "winmac_metal: custom FG edge/ride helpers (WINMAC_METALFX_FG_EDGE=%s, WINMAC_METALFX_FG_RIDE=%s)\n",
+                !pso ? (err ? err.localizedDescription.UTF8String : "failed") : fg_edge_on ? "on" : "off",
+                pso && fg_ride_on ? "on" : "off");
+    });
+    return pso;
+}
+
 // Why frame generation makes no frame, said once for each reason (a log used to show nothing at all for most).
 static void fg_idle(unsigned reason, const char *why)
 {
