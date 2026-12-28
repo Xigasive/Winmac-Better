@@ -4,6 +4,9 @@
 // Included once, at the same place, inside the bridge source.
 
 #include <notify.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <time.h>
 
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
@@ -316,7 +319,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uchar chars[128];\n"
     "    uchar graph[64];\n"
     "};\n"
-    "constant uchar kHudGlyphs[56][7] = {\n"
+    "constant uchar kHudGlyphs[57][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -373,6 +376,7 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E},\n" // 53: B
     "    {0x11,0x12,0x14,0x18,0x14,0x12,0x11},\n" // 54: K
     "    {0x01,0x01,0x02,0x04,0x08,0x10,0x10},\n" // 55: /
+    "    {0x06,0x09,0x09,0x06,0x00,0x00,0x00},\n" // 56: degree sign
     "};\n"
     // Glyph rows: 0 (y 0..7), 1 (y 10..17), [frame-time graph y 20..33], 2 (y 37..44), 3 (y 47..54).
     "static inline bool hud_cell(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out, thread int &ry_out, thread uchar &raw_out) {\n"
@@ -393,7 +397,7 @@ static NSString *const PRESENT_SOURCE = @
     "static inline bool hud_lit(int2 gp, int ry, uchar raw) {\n"
     "    uint gx = uint(gp.x) % 6u;\n"
     "    uchar g = raw & 0x3Fu;\n"
-    "    if (ry < 0 || ry >= 7 || gx >= 5u || g >= 56u) return false;\n"
+    "    if (ry < 0 || ry >= 7 || gx >= 5u || g >= 57u) return false;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
     "}\n"
     "vertex V fps_hud_vertex(uint id [[vertex_id]], constant FpsHud &h [[buffer(0)]]) {\n"
@@ -543,6 +547,7 @@ static uint8_t hud_char_code(char ch)
     case 'B': return 53;
     case 'K': return 54;
     case '/': return 55;
+    case '^': return 56;
     default:  return 11;
     }
 }
@@ -595,6 +600,111 @@ static int hud_read_thermal_level(void)
     if (thermal_token >= 0 && notify_get_state(thermal_token, &level) == NOTIFY_STATUS_OK)
         return (int)level;
     return (int)[NSProcessInfo processInfo].thermalState;
+}
+
+// Apple Silicon SoC/CPU die temperature in Celsius, sampled on a QOS_CLASS_BACKGROUND
+// thread every 2 seconds so the presenting thread pays only a single relaxed atomic load
+// (0.0 ms impact on frame pacing). Uses IOHIDEventSystemClient PMU tdie* sensors via dlopen.
+static _Atomic int hud_cpu_temp_c = -1;
+
+static void *hud_temp_worker(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("winmac-hud-temp");
+    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!iokit) return NULL;
+
+    typedef void *(*fn_create_t)(CFAllocatorRef);
+    typedef void  (*fn_match_t)(void *, CFDictionaryRef);
+    typedef CFArrayRef (*fn_svcs_t)(void *);
+    typedef CFTypeRef (*fn_prop_t)(void *, CFStringRef);
+    typedef void *(*fn_ev_t)(void *, int64_t, int32_t, int64_t);
+    typedef double (*fn_fval_t)(void *, uint32_t);
+
+    fn_create_t p_create = (fn_create_t)dlsym(iokit, "IOHIDEventSystemClientCreate");
+    fn_match_t  p_match  = (fn_match_t)dlsym(iokit, "IOHIDEventSystemClientSetMatching");
+    fn_svcs_t   p_svcs   = (fn_svcs_t)dlsym(iokit, "IOHIDEventSystemClientCopyServices");
+    fn_prop_t   p_prop   = (fn_prop_t)dlsym(iokit, "IOHIDServiceClientCopyProperty");
+    fn_ev_t     p_ev     = (fn_ev_t)dlsym(iokit, "IOHIDServiceClientCopyEvent");
+    fn_fval_t   p_fval   = (fn_fval_t)dlsym(iokit, "IOHIDEventGetFloatValue");
+    if (!p_create || !p_match || !p_svcs || !p_prop || !p_ev || !p_fval) return NULL;
+
+    void *client = p_create(kCFAllocatorDefault);
+    if (!client) return NULL;
+
+    int page = 0xff00, usage = 5;
+    CFNumberRef num_page = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
+    CFNumberRef num_usage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
+    CFMutableDictionaryRef match = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (match && num_page && num_usage) {
+        CFDictionarySetValue(match, CFSTR("PrimaryUsagePage"), num_page);
+        CFDictionarySetValue(match, CFSTR("PrimaryUsage"), num_usage);
+        p_match(client, match);
+    }
+    if (match) CFRelease(match);
+    if (num_page) CFRelease(num_page);
+    if (num_usage) CFRelease(num_usage);
+
+    CFArrayRef svcs = p_svcs(client);
+    if (!svcs) { CFRelease(client); return NULL; }
+
+    // Cache only CPU/SoC die sensors ("PMU tdie*"; fall back to any "tdie*" on other chips).
+    void *sensors[32];
+    int n_sensors = 0;
+    CFIndex total = CFArrayGetCount(svcs);
+    for (int pass = 0; pass < 2 && n_sensors == 0; pass++) {
+        for (CFIndex i = 0; i < total && n_sensors < 32; i++) {
+            void *s = (void *)CFArrayGetValueAtIndex(svcs, i);
+            CFTypeRef pname = p_prop(s, CFSTR("Product"));
+            char buf[128] = {0};
+            if (pname && CFGetTypeID(pname) == CFStringGetTypeID()) {
+                CFStringGetCString((CFStringRef)pname, buf, sizeof(buf), kCFStringEncodingUTF8);
+            }
+            if (pname) CFRelease(pname);
+            int want = (pass == 0) ? (strncmp(buf, "PMU tdie", 8) == 0)
+                                   : (strstr(buf, "tdie") != NULL);
+            if (want) {
+                CFRetain(s);
+                sensors[n_sensors++] = s;
+            }
+        }
+    }
+    CFRelease(svcs);
+    if (n_sensors == 0) { CFRelease(client); return NULL; }
+
+    const uint32_t kTempField = (15u << 16);
+    for (;;) {
+        if (fps_overlay_enabled()) {
+            double peak = -1.0;
+            for (int i = 0; i < n_sensors; i++) {
+                void *ev = p_ev(sensors[i], 15, 0, 0);
+                if (ev) {
+                    double v = p_fval(ev, kTempField);
+                    CFRelease(ev);
+                    if (v >= 10.0 && v <= 125.0 && v > peak) peak = v;
+                }
+            }
+            if (peak >= 10.0) {
+                atomic_store_explicit(&hud_cpu_temp_c, (int)(peak + 0.5), memory_order_relaxed);
+            }
+        }
+        struct timespec ts = { 2, 0 };
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static void hud_temp_start_once(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        pthread_t th;
+        if (pthread_create(&th, NULL, hud_temp_worker, NULL) == 0)
+            pthread_detach(th);
+    });
 }
 
 // The counter of a real frame. `fg_armed`: frame generation is on and this Mac has it (whether or not it made frames).
@@ -700,7 +810,9 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     }
 
     // Rows are text with '\x01' switching dim (labels, units) on and off and '\x02' frame generation's chip.
-    char row0[64], row1[48], row2[48], row3[48];
+    hud_temp_start_once();
+    int disp_temp_c = atomic_load_explicit(&hud_cpu_temp_c, memory_order_relaxed);
+    char row0[64], row1[64], row2[64], row3[64];
     int fps_len = 4;
     if (disp_fps >= 0.0) {
         double f = disp_fps > 999.9 ? 999.9 : disp_fps;
@@ -726,7 +838,14 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
     if (disp_cpu >= 0.0) snprintf(cpu, sizeof(cpu), "%3.0f%%", disp_cpu); else snprintf(cpu, sizeof(cpu), " --%%");
     if (disp_ram_gb >= 0.0) snprintf(ram, sizeof(ram), "%4.1fG", disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb);
     else snprintf(ram, sizeof(ram), "--.-G");
-    if (disp_thermal >= 0) {
+    if (disp_temp_c >= 0 && disp_thermal >= 0) {
+        int t = disp_thermal > 9 ? 9 : disp_thermal;
+        int tc = disp_temp_c > 125 ? 125 : disp_temp_c;
+        snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s\x01 | \x01%d^C\x01 H\x01%d", cpu, ram, tc, t);
+    } else if (disp_temp_c >= 0) {
+        int tc = disp_temp_c > 125 ? 125 : disp_temp_c;
+        snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s\x01 | \x01%d^C", cpu, ram, tc);
+    } else if (disp_thermal >= 0) {
         int t = disp_thermal > 9 ? 9 : disp_thermal;
         snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s\x01 | HEAT\x01 %d", cpu, ram, t);
     } else {
@@ -791,19 +910,25 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
             snprintf(row2, sizeof(row2), "\x02 ! GPU ERR \x02 %llu", (unsigned long long)gpu_errs);
         } else if (disp_ram_gb >= total_ram_gb * 0.93) {
             alert_level = 2;
-            snprintf(row2, sizeof(row2), "\x02 ! RAM SWAP \x02 %.1fG/%.0fG", disp_ram_gb, total_ram_gb);
+            snprintf(row2, sizeof(row2), "\x02 ! RAM SWAP \x02 %.1fG", disp_ram_gb);
         } else if (disp_thermal >= 3) {
             alert_level = 2;
-            snprintf(row2, sizeof(row2), "\x02 ! HOT THROTTLE \x02 HEAT %d", disp_thermal);
+            if (disp_temp_c >= 0)
+                snprintf(row2, sizeof(row2), "\x02 ! HOT THROTTLE \x02 %d^C H%d", disp_temp_c, disp_thermal);
+            else
+                snprintf(row2, sizeof(row2), "\x02 ! HOT THROTTLE \x02 HEAT %d", disp_thermal);
         } else if (recent_hitch) {
             alert_level = last_hitch_ms >= 150.0 ? 2 : 1;
             snprintf(row2, sizeof(row2), "\x02 ! HITCH \x02 %.0f ms", last_hitch_ms > 999.0 ? 999.0 : last_hitch_ms);
         } else if (disp_thermal == 2) {
             alert_level = 1;
-            snprintf(row2, sizeof(row2), "\x02 ! HOT \x02 HEAT %d", disp_thermal);
+            if (disp_temp_c >= 0)
+                snprintf(row2, sizeof(row2), "\x02 ! HOT \x02 %d^C H%d", disp_temp_c, disp_thermal);
+            else
+                snprintf(row2, sizeof(row2), "\x02 ! HOT \x02 HEAT %d", disp_thermal);
         } else if (disp_ram_gb >= total_ram_gb * 0.84) {
             alert_level = 1;
-            snprintf(row2, sizeof(row2), "\x02 ! HIGH RAM \x02 %.1fG/%.0fG", disp_ram_gb, total_ram_gb);
+            snprintf(row2, sizeof(row2), "\x02 ! HIGH RAM \x02 %.1fG", disp_ram_gb);
         } else if (disp_fps >= 0.0 && disp_fps < 15.0) {
             alert_level = 1;
             snprintf(row2, sizeof(row2), "\x02 ! LOW FPS \x02 %.1f FPS", disp_fps);
