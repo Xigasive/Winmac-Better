@@ -220,6 +220,9 @@ struct ModFolderSnapshot: Equatable {
             ? url.lastPathComponent
             : String(url.lastPathComponent.dropLast(disabledSuffix.count))
         let baseLower = baseName.lowercased()
+        if baseLower == "wm_arm64_guard.dll" || baseLower == "wm_winhttp_stub.dll" {
+            return nil
+        }
         let kind: ModItem.Kind
         if baseLower == "vicehook.dll" {
             kind = .asiHost
@@ -294,7 +297,10 @@ struct ModsPage: View {
             }
             compatibilityCard
         }
-        .onAppear { reload() }
+        .onAppear {
+            ensureDefaultModsFolder()
+            reload()
+        }
         .onChange(of: s.settings.modsDir) { reload() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reload() }
     }
@@ -312,6 +318,29 @@ struct ModsPage: View {
         let candidate = root.appendingPathComponent("mods")
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir) && isDir.boolValue ? candidate : nil
+    }
+
+    private var modPatcherAppURL: URL? {
+        let candidates = [
+            root.appendingPathComponent("WinMacModPatcher.app"),
+            root.deletingLastPathComponent().appendingPathComponent("WinMacModPatcher.app"),
+            URL(fileURLWithPath: "/Volumes/PortableSSD/WinMacModPatcher/WinMacModPatcher.app"),
+        ]
+        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// Creates `<WinMac>/mods` automatically if missing and links it when no mods folder is set yet.
+    private func ensureDefaultModsFolder() {
+        guard s.settings.modsDir.isEmpty else { return }
+        let candidate = root.appendingPathComponent("mods")
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: candidate.path) {
+            try? fm.createDirectory(at: candidate, withIntermediateDirectories: true)
+        }
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
+            s.settings.modsDir = candidate.path
+        }
     }
 
     private var usingArm64Runtime: Bool {
@@ -468,8 +497,15 @@ struct ModsPage: View {
                         Button {
                             NSWorkspace.shared.open(URL(fileURLWithPath: s.settings.modsDir))
                         } label: {
-                            Label("Reveal in Finder", systemImage: "arrow.up.forward.square")
+                            Label("Open mods/ in Finder", systemImage: "arrow.up.forward.square")
                         }.buttonStyle(QuickChip())
+                        if let patcher = modPatcherAppURL {
+                            Button {
+                                NSWorkspace.shared.open(patcher)
+                            } label: {
+                                Label("Open ARM64 Mod Patcher", systemImage: "wand.and.stars")
+                            }.buttonStyle(QuickChip())
+                        }
                         Button { reload() } label: {
                             Label("Refresh", systemImage: "arrow.clockwise")
                         }.buttonStyle(QuickChip())
@@ -479,6 +515,16 @@ struct ModsPage: View {
                             reload()
                         } label: {
                             Label("Clear", systemImage: "xmark.circle")
+                        }.buttonStyle(QuickChip()).disabled(s.running)
+                    } else {
+                        Button {
+                            ensureDefaultModsFolder()
+                            reload()
+                            if !s.settings.modsDir.isEmpty {
+                                notify("Created and linked mods/ folder beside WinMac.app.")
+                            }
+                        } label: {
+                            Label("Create & Link mods/", systemImage: "folder.badge.plus")
                         }.buttonStyle(QuickChip()).disabled(s.running)
                     }
                 }
@@ -671,16 +717,47 @@ struct ModsPage: View {
     }
 
     private var compatibilityCard: some View {
-        Panel(spacing: 8) {
-            Text("How mods work on WinMac").font(.headline)
-            Text("• WinMac loads active **.dll** and **.asi** plugins directly from your mods folder (`WINMAC_MODS=1`, `WINMAC_MODS_DIR`) before starting the game.")
-                .font(.callout).foregroundStyle(.secondary).wraps()
-            Text("• If **vicehook.dll** is in the folder, it loads first and hosts the **.asi** plugins beside it automatically.")
-                .font(.callout).foregroundStyle(.secondary).wraps()
-            Text("• Turning a single plugin off renames it with `.disabled` (safe and reversible) while keeping its `.ini` config files intact.")
-                .font(.callout).foregroundStyle(.secondary).wraps()
-            Text("• Gameplay and script plugins work under Wine, while mods that hook Windows D3D12 graphics APIs directly do not run on the native Metal backend.")
-                .font(.callout).foregroundStyle(.secondary).wraps()
+        Panel(spacing: 10) {
+            HStack {
+                Label("How to Use Mods on WinMac (Step-by-Step Guide)", systemImage: "book.pages.fill")
+                    .font(.headline)
+                    .foregroundStyle(mint)
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("1. Adding & organizing mods").font(.subheadline.weight(.semibold))
+                Text("• WinMac automatically creates and links the **mods/** folder beside WinMac.app. Click **Open mods/ in Finder** (or drag & drop **.dll** / **.asi** files onto the panel above), then turn on the master switch.")
+                    .font(.callout).foregroundStyle(.secondary).wraps()
+                Text("• If **ViceHook.dll** is in **mods/**, it loads first and automatically hosts **.asi** plugins (such as **ViceMenu.asi**) and Lua/JS scripts inside **mods/scripts/**.")
+                    .font(.callout).foregroundStyle(.secondary).wraps()
+                Text("• Toggling any plugin off renames it with `.disabled` (safe and reversible) without touching its `.ini` settings.")
+                    .font(.callout).foregroundStyle(.secondary).wraps()
+            }
+
+            Divider().opacity(0.5)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("2. Native ARM64 vs Rosetta 2 compatibility").font(.subheadline.weight(.semibold))
+                Text("• **ARM64EC Safe (green badge):** Data-patch mods, Lua/JS scripts, and patched builds (using **WinMacModPatcher.app** or ARM64EC-safe builds) run directly under **Native ARM64** with zero crashes.")
+                    .font(.callout).foregroundStyle(.secondary).wraps()
+                Text("• **x86_64 hook & winhttp.dll plugins:** Unpatched plugins that inline-hook Wine DLLs (`0xc000001d`) or call `winhttp.dll` are safely skipped under Native ARM64. Either patch them with **WinMacModPatcher.app** (keeps backup `.orig.bak`) or switch **Wine Runtime → Rosetta 2 (Safe)** above.")
+                    .font(.callout).foregroundStyle(.secondary).wraps()
+                Text("• **Overlays on Metal:** Mods using WinMac's native Metal overlay API (`winmac_overlay_*`, such as ViceMenu) render directly over Metal 3 and Metal 4. Standalone D3D12/DXGI ImGui overlays require `WINMAC_GPU=d3d12`.")
+                    .font(.callout).foregroundStyle(.secondary).wraps()
+            }
+
+            Divider().opacity(0.5)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("3. In-game keys & troubleshooting").font(.subheadline.weight(.semibold))
+                Text("• Wait until the game finishes loading into active gameplay before pressing mod hotkeys. For **ViceMenu**, press **fn + F4** (or **RB + D-pad Right** on a controller); press **~** (left of 1) for the console.")
+                    .font(.callout).foregroundStyle(.secondary).wraps()
+                Text("• WinMac's native input blocking (`winmac_input_set_mod_block`) keeps menu keys, mouse clicks, and Xbox/DualSense navigation buttons from leaking into the game while a mod menu is open.")
+                    .font(.callout).foregroundStyle(.secondary).wraps()
+                Text("• If a plugin does not appear, check **mods/ViceHook.log** and **mods/arm64_guard.log** (or the session log in `bench-logs/`).")
+                    .font(.callout).foregroundStyle(.secondary).wraps()
+            }
         }
     }
 

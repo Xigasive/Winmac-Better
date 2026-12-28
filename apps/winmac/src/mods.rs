@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
+/// Support runtime shims deployed alongside patched mods (loaded via IAT, not as standalone plugins).
+const HELPER_SHIMS: &[&str] = &["wm_arm64_guard.dll", "wm_winhttp_stub.dll"];
+
 /// Known x86_64 hook plugins that write x86_64 `jmp rel32` (0xE9) patches over
 /// host code, crashing immediately with `0xc000001d` under ARM64EC.
 const KNOWN_X64_HOOK_MODS: &[&str] = &["vicehook.dll", "kerosene.asi"];
@@ -359,6 +362,9 @@ fn load_folders(
         let mut host_loaded = false;
         for path in files {
             let Some(name) = lower(&path) else { continue };
+            if HELPER_SHIMS.contains(&name.as_str()) {
+                continue;
+            }
             if !seen.insert(name) {
                 continue;
             }
