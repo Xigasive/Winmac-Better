@@ -252,98 +252,25 @@ fn wants_realtime(role: &str, output: bool, workers: bool) -> bool {
     }
 }
 
-/// What `WINMAC_AUDIO_ECORES` puts on Apple Silicon efficiency cores
-/// (adapted from earlier GPL-3.0-or-later projects; see NOTICE).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AudioEcores {
-    Off,
-    Workers,
-    All,
-}
-
-fn audio_ecores_mode(raw: Option<&str>) -> AudioEcores {
-    match raw.map(str::trim) {
-        None | Some("" | "0" | "off" | "false") => AudioEcores::Off,
-        Some(v) if v.eq_ignore_ascii_case("all") || v == "2" => AudioEcores::All,
-        Some(_) => AudioEcores::Workers,
-    }
-}
-
-fn audio_ecores_role(mode: AudioEcores, role: &str) -> bool {
-    match mode {
-        AudioEcores::Off => false,
-        AudioEcores::Workers => {
-            matches!(role, "apu-worker" | "dsp-worker") || role.starts_with("xma-decoder")
-        }
-        AudioEcores::All => true,
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn audio_ecores_covers(role: &str) -> bool {
-    static MODE: OnceLock<AudioEcores> = OnceLock::new();
-    let mode = *MODE.get_or_init(|| {
-        let mode = audio_ecores_mode(std::env::var("WINMAC_AUDIO_ECORES").ok().as_deref());
-        if mode != AudioEcores::Off {
-            tracing::info!(?mode, "WINMAC_AUDIO_ECORES: audio threads kept on efficiency cores");
-        }
-        mode
-    });
-    audio_ecores_role(mode, role)
-}
-
-#[cfg(test)]
-mod audio_ecores_tests {
-    use super::{AudioEcores, audio_ecores_mode, audio_ecores_role};
-
-    #[test]
-    fn modes_and_roles_parse() {
-        assert_eq!(audio_ecores_mode(None), AudioEcores::Off);
-        assert_eq!(audio_ecores_mode(Some("")), AudioEcores::Off);
-        assert_eq!(audio_ecores_mode(Some("0")), AudioEcores::Off);
-        assert_eq!(audio_ecores_mode(Some("1")), AudioEcores::Workers);
-        assert_eq!(audio_ecores_mode(Some("all")), AudioEcores::All);
-        assert!(audio_ecores_role(AudioEcores::Workers, "apu-worker"));
-        assert!(audio_ecores_role(AudioEcores::Workers, "xma-decoder-0"));
-        assert!(!audio_ecores_role(AudioEcores::Workers, "apu-mixer"));
-        assert!(audio_ecores_role(AudioEcores::All, "apu-mixer"));
-    }
-}
-
 /// Promotes the calling real-time audio thread once to `THREAD_PRIORITY_HIGHEST`
 /// and, through the Metal bridge, to a Mach real-time or precedence policy
 /// (Wine's priorities do not reach macOS's scheduler), so it is not starved
 /// by streaming, shader compilation or rendering threads.
 /// `WINMAC_AUDIO_PRIORITY=1` turns it on; `WINMAC_AUDIO_RT=0` then keeps
 /// the mixer off the real-time policy.
-/// `WINMAC_AUDIO_ECORES=1|all` instead pins the named audio threads to
-/// Apple Silicon efficiency cores (Darwin background band), keeping P-cores
-/// free for rendering threads on 4P-core Macs.
 pub(crate) fn promote_audio_thread(role: &'static str) {
     // Told apart for `WINMAC_SLEEP_DIRECT` whether or not the priority is raised.
     super::sleep_direct::mark_audio_thread();
     #[cfg(windows)]
     {
-        thread_local! {
-            static PROMOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        }
-        if audio_ecores_covers(role) {
-            PROMOTED.with(|done| {
-                if done.replace(true) {
-                    return;
-                }
-                let (ok, status, qos_rc, band) = winmac_gpu::efficiency_thread_qos();
-                // SAFETY: plain query of calling thread's Windows TID.
-                let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-                tracing::info!(role, tid, ok, status, qos_rc, band, "WINMAC_AUDIO_ECORES: audio thread on efficiency cores");
-            });
-            return;
-        }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         if !*ENABLED.get_or_init(|| {
             std::env::var_os("WINMAC_AUDIO_PRIORITY").is_some_and(|v| v == "1")
         }) {
             return;
+        }
+        thread_local! {
+            static PROMOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
         PROMOTED.with(|done| {
             if done.get() {

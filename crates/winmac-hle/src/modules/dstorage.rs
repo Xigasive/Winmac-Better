@@ -608,22 +608,6 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
-/// `WINMAC_DSTORAGE_WORKERS_BOOST=1` (adapted from earlier GPL-3.0-or-later
-/// projects; see NOTICE): on <=12-core Macs (e.g. 10-core M4), uses 3 primary
-/// + 2 burst workers (5 total) at `THREAD_PRIORITY_ABOVE_NORMAL` so streaming
-/// never starves behind title job threads while driving fast.
-fn dstorage_workers_boost_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("WINMAC_DSTORAGE_WORKERS_BOOST")
-            .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off" | "false"));
-        if on {
-            tracing::info!("WINMAC_DSTORAGE_WORKERS_BOOST=1: 3 primary + 2 burst workers at ABOVE_NORMAL on <=12c Macs");
-        }
-        on
-    })
-}
-
 /// Splits DirectStorage workers into normal-priority primaries and
 /// `BELOW_NORMAL` overflow burst helpers so fast-driving I/O bursts do not
 /// starve render or audio threads on 8–12 core Macs (see `NOTICE` for
@@ -637,17 +621,6 @@ fn dstorage_worker_split(parallelism: usize) -> (usize, usize) {
     };
     let burst = base.saturating_sub(primary).min(2);
     (primary, burst)
-}
-
-fn dstorage_worker_split_boosted(parallelism: usize) -> (usize, usize) {
-    let base = parallelism.max(1);
-    if base <= 12 {
-        let primary = base.min(3);
-        let burst = base.saturating_sub(primary).min(2);
-        (primary, burst)
-    } else {
-        dstorage_worker_split(base)
-    }
 }
 
 /// Spends spawn attempts on primaries first so a failed spawn never leaves a
@@ -734,14 +707,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|&n| (1..=256).contains(&n));
         let (primary, burst) = match explicit {
             Some(n) => (n, 0),
-            None => {
-                let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-                if dstorage_workers_boost_on() {
-                    dstorage_worker_split_boosted(cores)
-                } else {
-                    dstorage_worker_split(cores)
-                }
-            }
+            None => dstorage_worker_split(std::thread::available_parallelism().map_or(4, |n| n.get())),
         };
         let total = primary + burst;
         let mut slot = 0;
@@ -828,12 +794,10 @@ impl Scheduler {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool) {
     use windows_sys::Win32::System::Threading::{
-        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
     };
     let base = if burst {
         THREAD_PRIORITY_BELOW_NORMAL
-    } else if dstorage_workers_boost_on() {
-        THREAD_PRIORITY_ABOVE_NORMAL
     } else {
         THREAD_PRIORITY_NORMAL
     };

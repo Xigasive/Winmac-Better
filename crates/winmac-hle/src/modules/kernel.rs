@@ -383,36 +383,10 @@ pub extern "system" fn SuspendThread(thread: *mut c_void) -> u32 {
     host::suspend_thread(thread)
 }
 
-/// Optional upper bound on `SetThreadPriority` (`WINMAC_THREAD_PRIORITY_CAP`,
-/// adapted from earlier GPL-3.0-or-later projects; see NOTICE): prevents
-/// background title job threads from preempting frame/submit workers on
-/// 4P-core Macs. `THREAD_MODE_BACKGROUND_*` (`>= 0x10000`) are left untouched.
-fn thread_priority_cap() -> Option<i32> {
-    static CAP: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        let raw = std::env::var("WINMAC_THREAD_PRIORITY_CAP").ok()?;
-        let t = raw.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
-            return None;
-        }
-        let cap = t.parse::<i32>().ok()?;
-        tracing::info!(cap, "WINMAC_THREAD_PRIORITY_CAP: capping title thread priorities");
-        Some(cap)
-    })
-}
-
-fn apply_priority_cap(priority: i32, cap: Option<i32>) -> i32 {
-    match cap {
-        Some(c) if priority > c && priority < 0x10000 => c,
-        _ => priority,
-    }
-}
-
 /// As asked; with `WINMAC_THREAD_ORDER=1` the title's threads are ranked by who waits on whom instead
-/// ([`winmac_gpu::thread_order`]); with `WINMAC_THREAD_PRIORITY_CAP=<n>` priorities above `n` are capped.
+/// ([`winmac_gpu::thread_order`]).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    let capped = apply_priority_cap(priority, thread_priority_cap());
-    host::set_thread_priority(thread, winmac_gpu::thread_order::given(capped))
+    host::set_thread_priority(thread, winmac_gpu::thread_order::given(priority))
 }
 
 /// The thread's priority; with `WINMAC_THREAD_ORDER=1`, one that gives the thread the rank it has when it is put back.
