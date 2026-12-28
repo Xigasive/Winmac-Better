@@ -16,6 +16,25 @@ https://github.com/sahib453/WinMac
 
 ---
 
+## WinMac-Better optimizations (Apple Silicon M1–M5)
+
+This fork builds on WinMac with cross-chip performance, memory, latency, HUD, and mod-compatibility upgrades designed to scale automatically across **Apple M1, M2, M3, M4, and M5** Macs (16 GB to 64 GB+, macOS 15 and macOS 26+):
+
+| Feature | Applies to | What it does |
+|---|---|---|
+| **Auto-Optimize (M1–M5) preset** | All Apple Silicon Macs (M1–M5) | Detects GPU family (Apple 7–10), installed RAM, fanless/active cooling, and macOS version in **WinMac.app → Settings** to pick safe resolution, upscaler, memory budget, and frame generation defaults automatically. |
+| **Sub-step `MADV_FREE_REUSABLE` pager reclaim + auto 16 GB stream cap** | All Macs (auto stream cap on ≤ 16 GB only; measured on M4 16 GB only) | Returns freed 64 KiB pager chunks to macOS immediately via `MADV_FREE_REUSABLE`, evicts cold lazy wraps, and caps the title stream pool to 3200 MB on 16 GB Macs while leaving 24 GB+ Macs at full capacity. |
+| **Dual-queue pre-input Anti-Lag (`WINMAC_ANTI_LAG`) + Fresh Poll (`WINMAC_INPUT_FRESH`)** | All Macs on native Metal (measured on Apple family 9 / M4 only; untested on M1/M2/M3/M5) | Calibrates pre-input wait against GPU completion and polls controllers/mouse/keyboard right after release, cutting input-to-screen latency without starving GPU utilization. |
+| **Custom Metal 4 Frame Interpolator (`WINMAC_METALFX_FG_OWN`)** | Apple family 9–10 (M3/M4/M5) on macOS 26+ (measured on M4 only; untested on M3/M5; skipped on M1/M2 & macOS 15) | Lightweight native Metal 4 compute frame interpolator (~1.6–1.9 ms faster GPU time and lower VRAM than MetalFX FG). |
+| **Native Metal Mod Overlay API (`winmac_overlay_*`)** | All Macs (Metal 3 & Metal 4, Rosetta 2 & ARM64EC) | Exports `winmac_overlay_register`, `winmac_overlay_create_texture`, `winmac_overlay_destroy_texture`, and `winmac_overlay_submit` so mod menus render directly over native Metal presents (zero overhead when idle). |
+| **Native Mod Input Blocking (`winmac_input_set_mod_block`)** | All Macs (Rosetta 2 & ARM64EC) | Lets mods block menu keys, mouse clicks, and controller navigation buttons (Xbox and PlayStation/DualSense) from leaking into the game without inline-hooking ARM64EC Wine DLLs, with a 500 ms auto-expiry safety guard. |
+| **ARM64EC / `winhttp.dll` Mod Compatibility Guard + Runtime Switcher** | All Macs (macOS 27+ ARM64EC & Rosetta 2) | Scans `.dll`/`.asi` PE headers (`CHPEMetadataPointer`, imports, and `arm64ec_safe` exports) in both the loader and **WinMac.app → Mods**, warning or skipping incompatible x86_64 hook / `winhttp.dll` plugins before they can crash with `0xc000001d`, with a one-click **Rosetta 2 ↔ Native ARM64** toggle. |
+| **Upgraded in-game HUD** | All Macs | 64-frame sparkline graph, active DRAM footprint, background CPU die temperature, and low-overhead anomaly alerts. |
+
+> **Community testing note:** Memory, latency, and custom Metal 4 frame generation changes were measured on an **Apple M4 (Apple family 9, 16 GB)**. Reports from **M1, M2, M3, and M5** Macs are welcome so `switches.json` can record verified results per family.
+
+---
+
 ## Documentation
 
 | Guide | What it covers |

@@ -84,3 +84,7 @@ HANDOFF.md
 # Game logs and memory records from the Mac tools (bench-native.sh, memwatch.sh): they come from the game.
 /bench-logs/
 /WinMac.app/
+
+# Opt-in user mods folder (never committed)
+/mods/
+*.asi

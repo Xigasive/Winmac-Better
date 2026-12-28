@@ -128,14 +128,130 @@ struct SettingsPage: View {
                 }
             }
 
-            // Balanced 2x2 preset cards: never crowds into 4 narrow columns or clips titles
+            // Balanced 2x2 universal preset cards for Apple Silicon M1–M5 Macs
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                let chipLabel = MacHardware.chipName.isEmpty ? "Apple Silicon" : MacHardware.chipName
+                let fam = MacHardware.familyNumber ?? 9
+                let ram = MacHardware.ramGB
+                let hasMacOS26 = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+                let autoSub = "\(chipLabel) · \(ram) GB" + (ram <= 16 ? " · Anti-swap + Low Latency" : (fam >= 10 ? " · 1080p + FG + Anti-Lag" : " · 1080p MetalFX + Anti-Lag"))
+
                 presetCard(
-                    title: "16 GB Low-RAM (M4)",
-                    subtitle: "720p 58% + FG (~48 fps) · 2-frame overlap · Lean SSD cache",
-                    icon: "memorychip.fill",
-                    badge: MacHardware.ramGB <= 16 ? "Recommended" : nil,
+                    title: "Auto-Optimize (\(chipLabel))",
+                    subtitle: autoSub,
+                    icon: "sparkles",
+                    badge: "Recommended",
                     accent: steamGreenTop
+                ) {
+                    var switches: [String: String?] = [
+                        "WINMAC_MIMALLOC_FAST_PURGE": "1",
+                        "WINMAC_INPUT_CMD_GUARD": "1",
+                        "WINMAC_ANTI_LAG": "1",
+                        "WINMAC_INPUT_FRESH": "1",
+                        "WINMAC_METAL_EVICT_IDLE_WRAPS": "1",
+                        "WINMAC_METAL_ALIAS_LAZY": "1",
+                        "WINMAC_METAL_TEX_HEAP_CACHE": "1",
+                        "WINMAC_METAL_RELEASE_BATCH": "1",
+                        "WINMAC_UPLOAD_ASSIST": "1",
+                        "WINMAC_UPLOAD_ASSIST_UNTRIED": "1",
+                        "WINMAC_LOW_LATENCY": "balanced",
+                        "WINMAC_STEER_RAMP": "0",
+                        "WINMAC_METAL_RETINA": "0",
+                        "WINMAC_NO_YIELD_TO_ZERO": "1",
+                    ]
+
+                    // Upscaler: M1–M4 favor MetalFX temporal (lower GPU cost); M5 can use FSR 4 if installed.
+                    if fam >= 10 && s.fsrInstalled {
+                        switches["WINMAC_FSR4"] = "1"
+                        switches["WINMAC_FIDELITYFX_METALFX"] = nil
+                    } else {
+                        switches["WINMAC_FSR4"] = "0"
+                        switches["WINMAC_FIDELITYFX_METALFX"] = "temporal"
+                    }
+
+                    // Frame generation (macOS 26+ only; custom Metal 4 interpolator on Apple family 9+ M3–M5).
+                    if hasMacOS26 {
+                        switches["WINMAC_METALFX_FG"] = "1"
+                        if fam >= 9 {
+                            switches["WINMAC_METALFX_FG_OWN"] = "1"
+                            switches["WINMAC_METALFX_FG_ALONE"] = "1"
+                        } else {
+                            switches["WINMAC_METALFX_FG_OWN"] = "0"
+                            switches["WINMAC_METALFX_FG_ALONE"] = "0"
+                        }
+                    } else {
+                        switches["WINMAC_METALFX_FG"] = "0"
+                        switches["WINMAC_METALFX_FG_OWN"] = "0"
+                    }
+
+                    // Memory & resolution tier by installed RAM + GPU family (M1–M5).
+                    if ram <= 16 {
+                        switches["WINMAC_SET"] = "16gb"
+                        switches["WINMAC_PREBUILT"] = "0"
+                        switches["WINMAC_FILE_CACHE_LEAN"] = "1"
+                        switches["WINMAC_METAL_GOVERNOR"] = "1"
+                        switches["WINMAC_METAL_GOVERNOR_GB"] = nil
+                        switches["WINMAC_METAL_ASYNC_REAP"] = "0"
+                        switches["WINMAC_METAL_TEX_MIP_DROP"] = "1"
+                        switches["WINMAC_DIRECT_TEXTURES"] = "0"
+                        switches["WINMAC_METAL_BUF_HEAP_MB"] = "64"
+                        switches["WINMAC_IDLE_TEXTURE_MEMORY"] = "60"
+                        switches["WINMAC_DSTORAGE_STORE"] = "bcpack"
+                        switches["WINMAC_DSTORAGE_MEMCACHE_MB"] = "128"
+                        switches["WINMAC_DSTORAGE_MEMCACHE_ZLIB"] = "0"
+                        switches["WINMAC_DSTORAGE_MEMCACHE_ZLIB_MB"] = nil
+                        switches["WINMAC_KEPT_MIPS_HEADROOM"] = "0"
+                        switches["WINMAC_NATIVE_ATOMICS"] = "0"
+                        switches["WINMAC_STREAM_BUDGET"] = nil
+                        switches["WINMAC_MAPDATA_BUDGET"] = "120"
+                        switches["WINMAC_KEPT_MIPS_MB"] = "320"
+                        switches["WINMAC_ELASTIC_CUT_MB"] = "512"
+                        switches["WINMAC_OUTPUT"] = "1280x720"
+                        switches["WINMAC_UPSCALER_MODE"] = nil
+                        switches["RAYS"] = "0"
+                        switches["WINMAC_AMBIENT"] = "estimate"
+                        switches["WINMAC_METAL_AMBIENT_FAST_TRIG"] = "1"
+                        switches["WINMAC_DEPTH_OF_FIELD"] = "0"
+                        switches["WINMAC_HEAT_HAZE"] = "0"
+                        switches["WINMAC_CROWD_DENSITY"] = "0.2"
+                        switches["WINMAC_TRAFFIC_DENSITY"] = "0.2"
+                        switches["WINMAC_DRAW_SCALE"] = "0.5"
+                    } else {
+                        switches["WINMAC_SET"] = nil
+                        switches["WINMAC_FILE_CACHE_LEAN"] = "0"
+                        switches["WINMAC_METAL_GOVERNOR"] = nil
+                        switches["WINMAC_METAL_TEX_MIP_DROP"] = nil
+                        switches["WINMAC_CROWD_DENSITY"] = nil
+                        switches["WINMAC_TRAFFIC_DENSITY"] = nil
+                        switches["WINMAC_DRAW_SCALE"] = nil
+                        switches["WINMAC_DEPTH_OF_FIELD"] = nil
+                        switches["WINMAC_HEAT_HAZE"] = nil
+                        switches["WINMAC_UPSCALER_MODE"] = nil
+                        // M1/M2 (family 7–8) benefit from 720p/936p and stand-in lighting; M3–M5 24 GB+ run 1080p smoothly.
+                        if fam <= 8 {
+                            switches["WINMAC_OUTPUT"] = ram >= 32 ? "1664x936" : "1280x720"
+                            switches["RAYS"] = "0"
+                        } else if fam >= 10 {
+                            switches["WINMAC_OUTPUT"] = "1920x1080"
+                            switches["RAYS"] = "compute"
+                        } else {
+                            switches["WINMAC_OUTPUT"] = MacHardware.fanless ? "1664x936" : "1920x1080"
+                            switches["RAYS"] = "0"
+                        }
+                    }
+
+                    if Settings.arm64Supported && s.arm64Installed && s.arm64CrossArch {
+                        switches[wineRuntime.id] = "arm64-crossarch"
+                    }
+                    applyTune("Auto-Optimize (\(chipLabel), \(ram) GB)", switches, enableLog: true)
+                }
+
+                presetCard(
+                    title: "16 GB Low-RAM Smooth (M1–M5)",
+                    subtitle: "720p · Anti-swap · Lean SSD cache · Low latency",
+                    icon: "memorychip.fill",
+                    badge: ram <= 16 ? "16 GB Safe" : nil,
+                    accent: mint
                 ) {
                     var switches: [String: String?] = [
                         "WINMAC_SET": "16gb",
@@ -143,13 +259,9 @@ struct SettingsPage: View {
                         "WINMAC_FILE_CACHE_LEAN": "1",
                         "WINMAC_MIMALLOC_FAST_PURGE": "1",
                         "WINMAC_INPUT_CMD_GUARD": "1",
-                        "WINMAC_METALFX_FG_OWN": "1",
-                        "WINMAC_METALFX_FG_ALONE": "1",
                         "WINMAC_ANTI_LAG": "1",
                         "WINMAC_INPUT_FRESH": "1",
                         "WINMAC_METAL_GOVERNOR": "1",
-                        "WINMAC_METAL_GOVERNOR_GB": nil,
-                        "WINMAC_METAL_ASYNC_REAP": "0",
                         "WINMAC_METAL_EVICT_IDLE_WRAPS": "1",
                         "WINMAC_METAL_ALIAS_LAZY": "1",
                         "WINMAC_METAL_TEX_HEAP_CACHE": "1",
@@ -158,21 +270,14 @@ struct SettingsPage: View {
                         "WINMAC_METAL_BUF_HEAP_MB": "64",
                         "WINMAC_METAL_RELEASE_BATCH": "1",
                         "WINMAC_IDLE_TEXTURE_MEMORY": "60",
-                        "WINMAC_UPLOAD_ASSIST": "1",
-                        "WINMAC_UPLOAD_ASSIST_UNTRIED": "1",
                         "WINMAC_DSTORAGE_STORE": "bcpack",
                         "WINMAC_DSTORAGE_MEMCACHE_MB": "128",
                         "WINMAC_DSTORAGE_MEMCACHE_ZLIB": "0",
-                        "WINMAC_DSTORAGE_MEMCACHE_ZLIB_MB": nil,
-                        "WINMAC_KEPT_MIPS_HEADROOM": "0",
-                        "WINMAC_NATIVE_ATOMICS": "0",
-                        "WINMAC_STREAM_BUDGET": nil,
                         "WINMAC_MAPDATA_BUDGET": "120",
                         "WINMAC_KEPT_MIPS_MB": "320",
                         "WINMAC_ELASTIC_CUT_MB": "512",
-                        "WINMAC_RELEASE_COPIES": nil,
                         "WINMAC_FIDELITYFX_METALFX": "temporal",
-                        "WINMAC_METALFX_FG": "1",
+                        "WINMAC_FSR4": "0",
                         "WINMAC_LOW_LATENCY": "balanced",
                         "WINMAC_STEER_RAMP": "0",
                         "RAYS": "0",
@@ -181,55 +286,55 @@ struct SettingsPage: View {
                         "WINMAC_DEPTH_OF_FIELD": "0",
                         "WINMAC_HEAT_HAZE": "0",
                         "WINMAC_OUTPUT": "1280x720",
-                        "WINMAC_UPSCALER_MODE": nil,
                         "WINMAC_METAL_RETINA": "0",
                         "WINMAC_CROWD_DENSITY": "0.2",
                         "WINMAC_TRAFFIC_DENSITY": "0.2",
                         "WINMAC_DRAW_SCALE": "0.5",
                         "WINMAC_NO_YIELD_TO_ZERO": "1",
                     ]
-                    if Settings.arm64Supported && s.arm64Installed && s.arm64CrossArch {
-                        switches[wineRuntime.id] = "arm64-crossarch"
+                    if hasMacOS26 {
+                        switches["WINMAC_METALFX_FG"] = "1"
+                        switches["WINMAC_METALFX_FG_OWN"] = fam >= 9 ? "1" : "0"
+                        switches["WINMAC_METALFX_FG_ALONE"] = fam >= 9 ? "1" : "0"
                     }
-                    applyTune("16 GB Smooth FG (~48 fps) + M4 Tuned (v0.1.20 ARM64EC)", switches, enableLog: true)
+                    applyTune("16 GB Low-RAM Smooth (M1–M5)", switches, enableLog: true)
                 }
 
                 presetCard(
-                    title: "Air / 16 GB Smooth",
-                    subtitle: "720p Quality · MetalFX · Lighter streets",
-                    icon: "leaf.fill",
-                    accent: mint
-                ) {
-                    applyTune("Air / 16 GB Smooth", [
-                        "WINMAC_OUTPUT": "1280x720", "RAYS": "0", "WINMAC_UPSCALER_MODE": "quality",
-                        "WINMAC_FIDELITYFX_METALFX": "temporal", "WINMAC_SET": "16gb", "WINMAC_METAL_RETINA": "0",
-                        "WINMAC_CROWD_DENSITY": "0.2", "WINMAC_TRAFFIC_DENSITY": "0.2", "WINMAC_DRAW_SCALE": "0.5",
-                        "WINMAC_NO_YIELD_TO_ZERO": "1", "WINMAC_METAL_TEX_MIP_DROP": nil
-                    ], clearLowRamExtras: true)
-                }
-
-                presetCard(
-                    title: "1080p Smooth",
-                    subtitle: "1080p Balanced (58%) · MetalFX · No rays",
+                    title: "1080p Balanced (24 GB+)",
+                    subtitle: "1080p Balanced (58%) · MetalFX · Anti-Lag",
                     icon: "gauge.with.dots.needle.67percent",
                     accent: mint
                 ) {
-                    applyTune("1080p Smooth", [
+                    var switches: [String: String?] = [
                         "WINMAC_OUTPUT": "1920x1080", "RAYS": "0", "WINMAC_UPSCALER_MODE": nil,
-                        "WINMAC_FIDELITYFX_METALFX": "temporal", "WINMAC_NO_YIELD_TO_ZERO": "1",
-                        "WINMAC_METAL_TEX_MIP_DROP": nil
-                    ], clearLowRamExtras: true)
+                        "WINMAC_FIDELITYFX_METALFX": "temporal", "WINMAC_ANTI_LAG": "1",
+                        "WINMAC_INPUT_FRESH": "1", "WINMAC_MIMALLOC_FAST_PURGE": "1",
+                        "WINMAC_INPUT_CMD_GUARD": "1", "WINMAC_NO_YIELD_TO_ZERO": "1",
+                        "WINMAC_METAL_TEX_MIP_DROP": nil, "WINMAC_METAL_RETINA": "0",
+                    ]
+                    if hasMacOS26 && fam >= 9 {
+                        switches["WINMAC_METALFX_FG"] = "1"
+                        switches["WINMAC_METALFX_FG_OWN"] = "1"
+                    }
+                    applyTune("1080p Balanced (24 GB+)", switches, clearLowRamExtras: true)
                 }
 
                 presetCard(
-                    title: "1080p Hardware Rays",
-                    subtitle: "1080p Balanced · Metal hardware ray tracing",
+                    title: fam >= 9 ? "1080p Ray Traced (M3–M5)" : "720p Compute Rays (M1–M2)",
+                    subtitle: fam >= 9 ? "1080p Balanced · Metal hardware ray tracing" : "M1/M2 uses compute rays (no hardware RT cores)",
                     icon: "sun.max.fill",
                     accent: warning
                 ) {
-                    applyTune("1080p Hardware Rays", [
-                        "WINMAC_OUTPUT": "1920x1080", "RAYS": "1", "WINMAC_UPSCALER_MODE": nil,
-                        "WINMAC_NO_YIELD_TO_ZERO": "1", "WINMAC_METAL_TEX_MIP_DROP": nil
+                    applyTune(fam >= 9 ? "1080p Hardware Rays (M3–M5)" : "720p Compute Rays (M1–M2)", [
+                        "WINMAC_OUTPUT": fam >= 9 ? "1920x1080" : "1280x720",
+                        "RAYS": fam >= 9 ? "1" : "compute",
+                        "WINMAC_UPSCALER_MODE": nil,
+                        "WINMAC_FIDELITYFX_METALFX": "temporal",
+                        "WINMAC_ANTI_LAG": "1",
+                        "WINMAC_INPUT_FRESH": "1",
+                        "WINMAC_NO_YIELD_TO_ZERO": "1",
+                        "WINMAC_METAL_TEX_MIP_DROP": nil,
                     ], clearLowRamExtras: true)
                 }
             }
