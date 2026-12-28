@@ -145,6 +145,7 @@ struct SettingsPage: View {
                         "WINMAC_INPUT_CMD_GUARD": "1",
                         "WINMAC_METALFX_FG_OWN": "1",
                         "WINMAC_METALFX_FG_ALONE": "1",
+                        "WINMAC_ANTI_LAG": "1",
                         "WINMAC_METAL_GOVERNOR": "1",
                         "WINMAC_METAL_GOVERNOR_GB": nil,
                         "WINMAC_METAL_ASYNC_REAP": "0",

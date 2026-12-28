@@ -1461,6 +1461,8 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    // mac: `WINMAC_ANTI_LAG`: hold right before reading controller/keyboard input so input enters the frame as late as possible.
+    winmac_gpu::anti_lag::looks(None::<fn()>);
     let hub = hub(this);
     let mut state = hub.state();
     let newest = |i: usize| {

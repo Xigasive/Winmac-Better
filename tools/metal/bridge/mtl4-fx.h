@@ -888,6 +888,7 @@ static BOOL present_mtl4_body_impl(
     m4q_tend();
     m4q_tend_screen(&mtl4_disp_queue, &mtl4_disp_fence, &mtl4_disp_fence_armed, &mtl4_disp_done_val);
     if (atomic_load(&mtl4_gpu_halted)) {
+        al_drop(a->frame);
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
         a->height = target.height;
@@ -1290,6 +1291,7 @@ static BOOL present_mtl4_body_impl(
                             u64 fg_commit_ns = now_ns();
                             [fgopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                                 (void)fg_retain;
+                                al_pair_over('g', frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
                                 mtl4_slow_note("frame generation", fg_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
                                 if (fb.error) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -1304,6 +1306,7 @@ static BOOL present_mtl4_body_impl(
                                 free(fg_gtr_copy);
                                 dispatch_semaphore_signal(fgsem);
                             }];
+                            al_sends(frame_id, 0);
                             [q4 commit:&cb_fg4 count:1 options:fgopts];
                             mtl4_last_on_m3 = 0;
 
@@ -1560,6 +1563,7 @@ static BOOL present_mtl4_body_impl(
         __block u64 interp_commit_ns = now_ns();
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
+            al_pair_over('g', frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
             mtl4_slow_note("present of a made frame", interp_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
             if (disp_i_unres) { for (id<MTLAllocation> al in disp_i_unres) unresident(al); }
             if (fb.error) {
@@ -1582,10 +1586,12 @@ static BOOL present_mtl4_body_impl(
         }
         if (before_fg) pace_display(drawable_interp, frame_id, 1);
         id<CAMetalDrawable> made = drawable_interp;
+        if (al_mode()) [made addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 0, d.presentedTime); }];
         void (^show_it)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
             interp_commit_ns = now_ns();
             idisp_gen = m4q_epoch(M4Q_SCREEN);
             [to waitForDrawable:made];
+            al_sends(frame_id, 0);
             [to commit:&cb_i4 count:1 options:iopts];
             [to signalDrawable:made];
             const double when = in_turn ? on_step_show(made, frame_id) : 0;
@@ -1603,6 +1609,7 @@ static BOOL present_mtl4_body_impl(
     // Stage 3b: real frame drawable blit on dedicated display queue dq4.
     int rp_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
     if (!mtl4_wait_sem(mtl4_pres_sem[rp_slot], "present_real")) {
+        al_drop(frame_id);
         if (show_made)
             present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
                 pthread_mutex_lock(&m4q_screen_commit);
@@ -1728,6 +1735,7 @@ static BOOL present_mtl4_body_impl(
     __block u64 real_commit_ns = now_ns();
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
+        al_pair_over('p', frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
         defer_unresident_drain(real_defer_unres);
         mtl4_slow_note("present", real_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
         if (real_unres) { for (id<MTLAllocation> al in real_unres) unresident(al); }
@@ -1746,10 +1754,12 @@ static BOOL present_mtl4_body_impl(
         os_unfair_lock_unlock(&spacing_lock);
     }
     if (before_fg) pace_display(drawable, frame_id, 0);
+    if (al_mode()) [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 1, d.presentedTime); }];
     u64 disp_done = ++mtl4_disp_val;
     mtl4_disp_done_val = disp_done;
     void (^show)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
         [to waitForDrawable:drawable];
+        al_sends(frame_id, 1);
         [to commit:&cb_r4 count:1 options:ropts];
         [to signalDrawable:drawable];
         [to signalEvent:mtl4_disp_ev value:disp_done];

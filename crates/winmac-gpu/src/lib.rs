@@ -43,6 +43,8 @@ mod alias_physical;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod alias_plan;
+// mac: pre-input anti-lag (`WINMAC_ANTI_LAG`).
+pub mod anti_lag;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod batch;

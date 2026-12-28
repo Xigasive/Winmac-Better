@@ -20,6 +20,8 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The flip event: where the title paces before presenting.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -188,6 +190,14 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// the frame thread, run perf3). A wait that
 /// comes within `limit` takes the tick here, under the clock's lock, so two
 /// threads waiting for one kind never take the same tick.
+/// The last flip tick handed out and the clock's interval (`crate::anti_lag`).
+fn flip_tick() -> Option<(Instant, Duration)> {
+    let clock = clock();
+    let c = clock.as_ref()?;
+    let ticks = last(FLIP).load(Ordering::Relaxed).checked_sub(c.first)?;
+    Some((c.start + c.interval.checked_mul(ticks.try_into().ok()?)?, c.interval))
+}
+
 fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
@@ -223,6 +233,12 @@ pub(crate) extern "system" fn wait(
     // The tick is only logged (diagnostics); taking it is what counts.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
+    if kind == FLIP
+        && crate::anti_lag::on()
+        && let Some((tick_at, apart)) = flip_tick()
+    {
+        crate::anti_lag::waits(tick_at, apart);
+    }
     let hr = if wait > limit {
         crate::pause::sleep_exact(limit);
         TIMEOUT
@@ -241,6 +257,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::anti_lag::begins(frame);
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

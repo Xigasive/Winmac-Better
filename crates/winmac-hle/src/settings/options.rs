@@ -28,6 +28,8 @@ pub enum Target {
     /// The frame-rate counter in the window's corner (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameCounter,
+    /// Pre-input anti-lag (`winmac_gpu::live`): 0 off, 1 on.
+    AntiLag,
     /// The title's own frame-rate limit (its settings block, `video.frameRateLimit`): frames a second,
     /// from which the title makes its frame interval and its game clock's least step.
     FrameRate,
@@ -189,6 +191,15 @@ pub const SETTINGS: &[Setting] = &[
         label: "FG motion clean-up",
         about: "Frame generation gets mended motion vectors and the title's real camera: meant to lessen the flicker around moving objects.",
         target: Target::FrameGenerationClean,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "anti_lag",
+        page: Page::Picture,
+        label: "Anti-lag",
+        about: "Reads the controller or keys as late as possible without making the GPU wait, cutting input latency when frame generation is on.",
+        target: Target::AntiLag,
         choices: SWITCH,
         when: When::Now,
     },

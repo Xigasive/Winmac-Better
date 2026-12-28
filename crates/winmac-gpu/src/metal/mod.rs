@@ -63,7 +63,8 @@ use bridge::{
 };
 #[cfg(windows)]
 use bridge::{
-    DisplayArgs, LayerArgs, NewBufferArgs, PanelArgs, PresentArgs, ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
+    AntiLagArgs, DisplayArgs, LayerArgs, NewBufferArgs, PanelArgs, PresentArgs, ResidentArgs, SubmitArgs, WaitArgs,
+    WrapArgs,
 };
 #[cfg(windows)]
 pub(crate) use bridge::{SamplerArgs, TextureArgs, ViewArgs};
@@ -818,26 +819,55 @@ impl Metal {
     /// [`Metal::completed`] reaches when the GPU has finished it, or the
     /// word where decoding stopped.
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
+        self.submit_waited(stream, 0)
+    }
+
+    pub(crate) fn submit_waited(&self, stream: &mut Stream, waited: u64) -> Result<u64, u64> {
         let words = stream.sealed();
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
-        // SAFETY: the entry's struct; the stream and its argument bytes
-        // outlive the call (the library copies arguments as it encodes).
-        let began = Instant::now();
-        unsafe { self.bridge.call(Call::Submit, &mut a) };
-        SUBMIT_ALL_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+        self.submit_words_waited(words, waited)
     }
 
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
+    #[allow(dead_code)]
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        self.submit_words_waited(words, 0)
+    }
+
+    pub(crate) fn submit_words_waited(&self, words: &[u64], waited: u64) -> Result<u64, u64> {
+        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, waited, ..Default::default() };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         let began = Instant::now();
         unsafe { self.bridge.call(Call::Submit, &mut a) };
         SUBMIT_ALL_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+    }
+
+    /// Pre-input anti-lag event or pre-input hold (`Call::AntiLag`).
+    pub(crate) fn anti_lag_call(&self, told: crate::anti_lag::Told) {
+        use crate::anti_lag::Told;
+        let ns = |d: Duration| d.as_nanos().min(u64::MAX as u128) as u64;
+        let mut a = match told {
+            Told::Begins { picture, ago } => AntiLagArgs { what: 0, picture, ago: ns(ago), ..Default::default() },
+            Told::Presents { picture, ago, tick, slack } => AntiLagArgs {
+                what: 1,
+                picture,
+                ago: ns(ago),
+                tick: tick.unwrap_or(0),
+                apart: u64::from(tick.is_some()),
+                slack: ns(slack),
+            },
+            Told::Looks { picture, tick, apart } => AntiLagArgs {
+                what: 2,
+                picture,
+                tick,
+                apart: ns(apart),
+                ..Default::default()
+            },
+        };
+        // SAFETY: `AntiLagArgs` matches `struct anti_lag_args` in `anti-lag-glue.h`.
+        unsafe { self.bridge.call(Call::AntiLag, &mut a) };
     }
 
     /// The last serial the GPU finished (one atomic load).
@@ -1097,6 +1127,14 @@ const REPORT: Duration = Duration::from_secs(5);
 /// Frames between checks that the drawable still has the window's size.
 pub(crate) const REFIT: u64 = 30;
 #[cfg(windows)]
+/// What the title's own threads tell the bridge for [`crate::anti_lag`]; returns once the title may go on.
+#[cfg(windows)]
+pub(crate) fn anti_lag(told: crate::anti_lag::Told) {
+    if let Some(m) = metal() {
+        m.anti_lag_call(told);
+    }
+}
+
 /// Tries for a layer before presenting stops for the run.
 const TRIES: u32 = 20;
 
@@ -1117,6 +1155,9 @@ impl Metal {
             let mut args = PanelArgs { op: 2, slot, value, ..Default::default() };
             // SAFETY: the entry's struct.
             unsafe { self.bridge.call(Call::Panel, &mut args) };
+            if slot == crate::live::Live::AntiLag as u64 && args.ok != 0 {
+                crate::anti_lag::turned(args.value != 0);
+            }
             crate::live::answered(slot, args.value, args.ok != 0);
         }
         tell_hdr(&self.bridge);

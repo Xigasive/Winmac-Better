@@ -61,6 +61,19 @@ pub(crate) enum Call {
     HdrDisplay = 30,
     MemoryWritable = 31,
     ReleaseBatch = 32,
+    AntiLag = 33,
+}
+
+/// Entry 33 (`anti_lag`): pre-input anti-lag events and pre-input hold (all times in ns).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct AntiLagArgs {
+    pub(crate) what: u64,
+    pub(crate) picture: u64,
+    pub(crate) ago: u64,
+    pub(crate) tick: i64,
+    pub(crate) apart: u64,
+    pub(crate) slack: u64,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -521,6 +534,8 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    /// How long this submission waited in the submit queue before commit, in ns (`crate::anti_lag`).
+    pub(crate) waited: u64,
 }
 
 #[repr(C)]

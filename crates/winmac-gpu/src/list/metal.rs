@@ -399,6 +399,8 @@ fn append_constants(out: &mut Vec<u8>, dwords: u32) -> &mut [[u8; 4]] {
 pub(crate) struct Recording {
     /// Segments closed before the current one (cut at waits), in order.
     done: Vec<Arc<Segment>>,
+    /// When this list was closed and by which thread (`crate::anti_lag`).
+    recorded: crate::anti_lag::Closed,
     current: Segment,
     /// The root views the last [`Recording::arguments`] put in its bytes.
     arg_fixes: ArgFixes,
@@ -476,6 +478,7 @@ impl Default for Recording {
     fn default() -> Self {
         Self {
             done: Vec::new(),
+            recorded: None,
             current: Segment::default(),
             arg_fixes: ArgFixes::default(),
             pipeline: 0,
@@ -2380,10 +2383,17 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
     list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// When `this` was closed, taken once when handed over (`crate::anti_lag`).
+#[cfg(windows)]
+pub(crate) fn newly_recorded(this: This) -> crate::anti_lag::Closed {
+    with_state(this, |r| r.recorded.take())
+}
+
 extern "system" fn close(this: This) -> crate::object::HRESULT {
     let uploads = list_uploads(this);
     let done = with_state(this, |r| {
         r.close_with(uploads);
+        r.recorded = crate::anti_lag::closes();
         r.done.clone()
     });
     // SAFETY: called from the list's own methods; publishes closed segments

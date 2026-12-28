@@ -119,7 +119,9 @@ Contains parts of HybridMac by bobaknabe,
 https://github.com/TheHandsomeShr3k/HybridMac
 
 GPL-3.0-or-later (`crates/winmac-gpu/src/file_pages.rs`, `apps/winmac/src/pgo.rs`,
-and the `WINMAC_FILE_CACHE_LEAN` file-cache helpers in `tools/macos/metal-bridge.sh`).
+the `WINMAC_FILE_CACHE_LEAN` file-cache helpers in `tools/macos/metal-bridge.sh`,
+and pre-input anti-lag in `crates/winmac-gpu/src/anti_lag.rs`,
+`tools/metal/bridge/anti-lag.h`, and `tools/metal/bridge/anti-lag-glue.h`).
 
 ---
 

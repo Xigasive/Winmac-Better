@@ -85,6 +85,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
+        Target::AntiLag => env("WINMAC_ANTI_LAG")?,
         Target::FrameRate => env("WINMAC_FRAME_RATE")?,
         Target::DetailDistance => crate::population::draw_scale().unwrap_or(1.0).to_string(),
         Target::FirstPerson => env("WINMAC_FIRST_PERSON")?,
@@ -189,6 +190,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
+        Target::AntiLag => live::ask(Live::AntiLag, number),
         Target::Hdr(tune) => {
             winmac_gpu::hdr::ask(tune, value);
             if tune == winmac_gpu::hdr::Tune::Output {
@@ -373,7 +375,7 @@ fn ours_status(target: Target) -> String {
             "Map navigation is off for this launch. Click and swipes still work.".to_owned()
         }
         Target::DualSense(_) | Target::SaveAndExit => String::new(),
-        Target::FrameCounter => String::new(),
+        Target::FrameCounter | Target::AntiLag => String::new(),
     }
 }
 
