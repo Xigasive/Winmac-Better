@@ -2,6 +2,100 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct ModPeInfo: Equatable {
+    enum Arch: String {
+        case x86_64 = "x86_64"
+        case arm64 = "ARM64"
+        case arm64ec = "ARM64EC"
+        case x86 = "x86 (32-bit)"
+        case unknown = "Unknown"
+    }
+
+    let arch: Arch
+    let importsWinHttp: Bool
+
+    static let unknown = ModPeInfo(arch: .unknown, importsWinHttp: false)
+
+    static func inspect(url: URL) -> ModPeInfo {
+        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+              data.count >= 0x40, data[0] == 0x4D, data[1] == 0x5A else {
+            return .unknown
+        }
+        func u16(_ off: Int) -> UInt16? {
+            guard off >= 0, off + 2 <= data.count else { return nil }
+            return UInt16(data[off]) | (UInt16(data[off + 1]) << 8)
+        }
+        func u32(_ off: Int) -> UInt32? {
+            guard off >= 0, off + 4 <= data.count else { return nil }
+            return UInt32(data[off])
+                | (UInt32(data[off + 1]) << 8)
+                | (UInt32(data[off + 2]) << 16)
+                | (UInt32(data[off + 3]) << 24)
+        }
+        guard let peOff32 = u32(0x3C) else { return .unknown }
+        let peOff = Int(peOff32)
+        guard peOff + 24 <= data.count,
+              data[peOff] == 0x50, data[peOff + 1] == 0x45,
+              data[peOff + 2] == 0, data[peOff + 3] == 0,
+              let machine = u16(peOff + 4),
+              let numSections = u16(peOff + 6),
+              let optSize = u16(peOff + 20) else {
+            return .unknown
+        }
+        let arch: Arch
+        switch machine {
+        case 0x8664: arch = .x86_64
+        case 0xAA64: arch = .arm64
+        case 0xA641: arch = .arm64ec
+        case 0x014C: arch = .x86
+        default: arch = .unknown
+        }
+
+        let optOff = peOff + 24
+        let secOff = optOff + Int(optSize)
+        func rvaToOffset(_ rva: UInt32) -> Int? {
+            for i in 0..<Int(numSections) {
+                let s = secOff + i * 40
+                guard let vSize = u32(s + 8), let vAddr = u32(s + 12),
+                      let rSize = u32(s + 16), let rPtr = u32(s + 20) else { return nil }
+                let span = max(vSize, rSize)
+                if rva >= vAddr && rva < vAddr &+ span {
+                    let delta = rva - vAddr
+                    if delta < rSize { return Int(rPtr) + Int(delta) }
+                }
+            }
+            return nil
+        }
+
+        var importsWinHttp = false
+        if let magic = u16(optOff) {
+            let rel: Int? = (magic == 0x10B) ? (96 + 8) : (magic == 0x20B ? (112 + 8) : nil)
+            if let rel, Int(optSize) >= rel + 8,
+               let impRva = u32(optOff + rel), impRva != 0,
+               var desc = rvaToOffset(impRva) {
+                for _ in 0..<512 {
+                    guard let nameRva = u32(desc + 12) else { break }
+                    let origThunk = u32(desc) ?? 0
+                    let firstThunk = u32(desc + 16) ?? 0
+                    if nameRva == 0 && origThunk == 0 && firstThunk == 0 { break }
+                    if nameRva != 0, let nameOff = rvaToOffset(nameRva), nameOff < data.count {
+                        let limit = min(data.count, nameOff + 256)
+                        var end = nameOff
+                        while end < limit && data[end] != 0 { end += 1 }
+                        if let name = String(bytes: data[nameOff..<end], encoding: .utf8),
+                           name.lowercased() == "winhttp.dll" {
+                            importsWinHttp = true
+                            break
+                        }
+                    }
+                    desc += 20
+                }
+            }
+        }
+        return ModPeInfo(arch: arch, importsWinHttp: importsWinHttp)
+    }
+}
+
 struct ModItem: Identifiable, Equatable {
     enum Kind: String {
         case asiHost = "ASI Host"
@@ -9,14 +103,33 @@ struct ModItem: Identifiable, Equatable {
         case dll = "DLL"
     }
 
+    static let knownX64HookMods: Set<String> = ["vicehook.dll", "kerosene.asi"]
+
     let url: URL
     let displayName: String
     let kind: Kind
     let enabled: Bool
     let size: Int64
     let modified: Date
+    let pe: ModPeInfo
 
     var id: String { url.path }
+
+    var isKnownX64Hook: Bool {
+        pe.arch == .x86_64 && Self.knownX64HookMods.contains(displayName.lowercased())
+    }
+
+    var blocksOnArm64: Bool {
+        pe.arch == .x86 || pe.importsWinHttp || isKnownX64Hook
+    }
+
+    var warnsOnArm64: Bool {
+        pe.arch == .x86_64 && !blocksOnArm64
+    }
+
+    var blocksOnRosetta: Bool {
+        pe.arch == .arm64 || pe.arch == .arm64ec || pe.arch == .x86
+    }
 
     var sizeText: String {
         ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
@@ -82,7 +195,15 @@ struct ModFolderSnapshot: Equatable {
         } else {
             return nil
         }
-        return ModItem(url: url, displayName: baseName, kind: kind, enabled: enabled, size: size, modified: modified)
+        return ModItem(
+            url: url,
+            displayName: baseName,
+            kind: kind,
+            enabled: enabled,
+            size: size,
+            modified: modified,
+            pe: ModPeInfo.inspect(url: url)
+        )
     }
 
     static func toggle(_ item: ModItem, to enable: Bool) throws {
@@ -118,6 +239,7 @@ struct ModsPage: View {
     var body: some View {
         PageBody {
             headerCard
+            runtimeCard
             if let note {
                 HStack(spacing: 10) {
                     Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -155,6 +277,100 @@ struct ModsPage: View {
         let candidate = root.appendingPathComponent("mods")
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir) && isDir.boolValue ? candidate : nil
+    }
+
+    private var usingArm64Runtime: Bool {
+        s.settings.arm64Translator != nil || s.settings.extra["WINMAC_WINE_ARM64"] == "1"
+    }
+
+    private var activeArm64Blockers: [ModItem] {
+        snapshot.plugins.filter { $0.enabled && $0.blocksOnArm64 }
+    }
+
+    private var activeArm64Warnings: [ModItem] {
+        snapshot.plugins.filter { $0.enabled && $0.warnsOnArm64 }
+    }
+
+    private var activeRosettaBlockers: [ModItem] {
+        snapshot.plugins.filter { $0.enabled && $0.blocksOnRosetta }
+    }
+
+    private var runtimeCard: some View {
+        let arm64Ready = Settings.arm64Supported && Settings.arm64Installed(root: root)
+        return Panel(spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("Wine Runtime").font(.headline)
+                        Tag(usingArm64Runtime ? "Native ARM64EC" : "Rosetta 2 (x86_64)",
+                            color: usingArm64Runtime ? .accentColor : mint)
+                    }
+                    Text(usingArm64Runtime
+                         ? "Runs native arm64ec winmac.exe. x86_64 hook mods (ViceHook, Kerosene) and winhttp.dll mods require Rosetta 2."
+                         : "Recommended safe default for x86_64 .dll / .asi hook mods and winhttp.dll plugins.")
+                        .font(.callout).foregroundStyle(.secondary).wraps()
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    Button("Rosetta 2 (Safe)") {
+                        s.settings.values.removeValue(forKey: wineRuntime.id)
+                        s.settings.extra.removeValue(forKey: "WINMAC_WINE_ARM64")
+                        notify("Switched runtime to Rosetta 2 (x86_64 — safe for hook & winhttp.dll mods).")
+                    }
+                    .buttonStyle(QuickChip(active: !usingArm64Runtime))
+                    .disabled(s.running)
+
+                    if arm64Ready {
+                        Button("Native ARM64") {
+                            let mode = Settings.arm64CrossArchInstalled(root: root) ? "arm64-crossarch" : "arm64-fex"
+                            s.settings.values[wineRuntime.id] = mode
+                            notify("Switched runtime to Native ARM64 (\(mode)).")
+                        }
+                        .buttonStyle(QuickChip(active: usingArm64Runtime))
+                        .disabled(s.running)
+                    }
+                }
+            }
+
+            if s.settings.modsEnabled && usingArm64Runtime && !activeArm64Blockers.isEmpty {
+                let names = activeArm64Blockers.map(\.displayName).joined(separator: ", ")
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(warning).padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Incompatible with Native ARM64EC: \(names)").fontWeight(.semibold)
+                        Text("x86_64 host-hook mods crash ARM64EC with 0xc000001d (ILLEGAL_INSTRUCTION), and winhttp.dll plugins crash ARM64EC Wine. WinMac will skip these on ARM64EC — switch to Rosetta 2 to load them.")
+                            .font(.callout).foregroundStyle(.secondary).wraps()
+                    }
+                    Spacer()
+                    Button("Switch to Rosetta 2") {
+                        s.settings.values.removeValue(forKey: wineRuntime.id)
+                        s.settings.extra.removeValue(forKey: "WINMAC_WINE_ARM64")
+                        notify("Switched runtime to Rosetta 2 so your x86_64 mods can load safely.")
+                    }.buttonStyle(QuickChip(active: true)).disabled(s.running)
+                }
+                .padding(10)
+                .background(warning.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+            } else if s.settings.modsEnabled && usingArm64Runtime && !activeArm64Warnings.isEmpty {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "info.circle.fill").foregroundStyle(warning).padding(.top, 2)
+                    Text("You have \(activeArm64Warnings.count) x86_64 plugin(s) enabled under Native ARM64EC. Data-patch mods may work, but hook-based plugins should use Rosetta 2.")
+                        .font(.callout).foregroundStyle(.secondary).wraps()
+                    Spacer()
+                }
+                .padding(10)
+                .background(warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            } else if s.settings.modsEnabled && !usingArm64Runtime && !activeRosettaBlockers.isEmpty {
+                let names = activeRosettaBlockers.map(\.displayName).joined(separator: ", ")
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(warning).padding(.top, 2)
+                    Text("ARM64/incompatible plugin(s) detected under Rosetta 2: \(names). Switch to Native ARM64 or disable them.")
+                        .font(.callout).foregroundStyle(.secondary).wraps()
+                    Spacer()
+                }
+                .padding(10)
+                .background(warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
     }
 
     // MARK: Cards
@@ -346,6 +562,17 @@ struct ModsPage: View {
                         .fontWeight(.medium)
                         .foregroundStyle(item.enabled ? .primary : .secondary)
                     Tag(item.kind.rawValue, color: item.kind == .asiHost ? mint : .secondary)
+                    if item.pe.arch != .unknown {
+                        Tag(item.pe.arch.rawValue, color: .secondary)
+                    }
+                    if item.pe.importsWinHttp {
+                        Tag("winhttp.dll", color: warning)
+                    }
+                    if item.enabled && usingArm64Runtime && item.blocksOnArm64 {
+                        Tag("Needs Rosetta 2", color: warning)
+                    } else if item.enabled && !usingArm64Runtime && item.blocksOnRosetta {
+                        Tag("Needs ARM64", color: warning)
+                    }
                     if !item.enabled { Tag("Disabled", color: warning) }
                 }
                 Text("\(item.sizeText) · Updated \(item.modified.formatted(date: .abbreviated, time: .shortened))")

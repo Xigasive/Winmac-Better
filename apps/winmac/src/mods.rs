@@ -4,8 +4,16 @@
 //! Opt-in on macOS: set `WINMAC_MODS=1` (loads from `mods/` beside the
 //! executable) or `WINMAC_MODS_DIR=<path>`.
 //!
-//! Note: script and gameplay mods work under Wine, while mods that hook
-//! Windows D3D12 APIs directly will not work on the native Metal backend.
+//! Before calling `LoadLibraryW`, WinMac inspects each plugin's PE header and
+//! import directory:
+//! - Under Native ARM64EC (`arm64ec-pc-windows-msvc`), known x86_64 host-hook
+//!   mods (`vicehook.dll`, `kerosene.asi` — which patch x86_64 `jmp rel32`
+//!   bytes over ARM64 code and crash with `0xc000001d`) and plugins importing
+//!   `winhttp.dll` (which crash ARM64EC Wine in `rpcrt4.dll`/`secur32.dll`) are
+//!   skipped with a clear warning recommending Rosetta 2 unless
+//!   `WINMAC_MODS_FORCE_ARM64=1` is set.
+//! - Under Rosetta 2 (`x86_64`), ARM64/ARM64EC plugins and 32-bit x86 plugins
+//!   are skipped cleanly instead of failing inside `LoadLibraryW`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,15 +21,226 @@ use std::path::{Path, PathBuf};
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
+/// Known x86_64 hook plugins that write x86_64 `jmp rel32` (0xE9) patches over
+/// host code, crashing immediately with `0xc000001d` under ARM64EC.
+const KNOWN_X64_HOOK_MODS: &[&str] = &["vicehook.dll", "kerosene.asi"];
+
+/// PE COFF `Machine` architecture of a `.dll` or `.asi` plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeArch {
+    X86,
+    X86_64,
+    Arm64,
+    Arm64Ec,
+    Other(u16),
+}
+
+impl PeArch {
+    fn label(self) -> &'static str {
+        match self {
+            PeArch::X86 => "x86 (32-bit)",
+            PeArch::X86_64 => "x86_64",
+            PeArch::Arm64 => "ARM64",
+            PeArch::Arm64Ec => "ARM64EC",
+            PeArch::Other(_) => "unknown",
+        }
+    }
+}
+
+/// Summary extracted from a plugin's PE header and import table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeInfo {
+    pub(crate) arch: PeArch,
+    pub(crate) imports_winhttp: bool,
+}
+
+/// Compatibility verdict for one mod against the running `winmac.exe` host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Compat {
+    Ok,
+    Warn(String),
+    Skip(String),
+}
+
 /// What happened to one mod file in [`load_folders`].
 #[derive(Debug, PartialEq, Eq)]
 enum ModEvent {
     /// Loaded.
     Loaded(PathBuf),
+    /// Loaded after printing a compatibility warning.
+    Warned(PathBuf, String),
+    /// Skipped before `LoadLibraryW` because it is incompatible with the host runtime.
+    Skipped(PathBuf, String),
     /// `LoadLibraryW` failed with this Windows error.
     Failed(PathBuf, u32),
     /// An `.asi` beside a plugin host that loaded: the host loads it.
     LeftToHost { asi: PathBuf, host: PathBuf },
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+/// Converts a PE RVA to a file offset using the section table.
+fn rva_to_offset(bytes: &[u8], sec_table: usize, num_sections: usize, rva: u32) -> Option<usize> {
+    for i in 0..num_sections {
+        let off = sec_table.checked_add(i.checked_mul(40)?)?;
+        let virt_size = read_u32_le(bytes, off + 8)?;
+        let virt_addr = read_u32_le(bytes, off + 12)?;
+        let raw_size = read_u32_le(bytes, off + 16)?;
+        let raw_ptr = read_u32_le(bytes, off + 20)?;
+        let span = virt_size.max(raw_size);
+        if rva >= virt_addr && rva < virt_addr.saturating_add(span) {
+            let delta = rva - virt_addr;
+            if delta < raw_size {
+                return (raw_ptr as usize).checked_add(delta as usize);
+            }
+        }
+    }
+    None
+}
+
+/// Reads the PE COFF machine type and scans the import directory for `winhttp.dll`.
+pub(crate) fn inspect_pe(bytes: &[u8]) -> Option<PeInfo> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = read_u32_le(bytes, 0x3C)? as usize;
+    if bytes.get(pe_off..pe_off + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let coff = pe_off + 4;
+    let machine = read_u16_le(bytes, coff)?;
+    let num_sections = read_u16_le(bytes, coff + 2)? as usize;
+    let opt_size = read_u16_le(bytes, coff + 16)? as usize;
+    let opt = coff + 20;
+    let sec_table = opt.checked_add(opt_size)?;
+
+    let arch = match machine {
+        0x014C => PeArch::X86,
+        0x8664 => PeArch::X86_64,
+        0xAA64 => PeArch::Arm64,
+        0xA641 => PeArch::Arm64Ec,
+        other => PeArch::Other(other),
+    };
+
+    let mut imports_winhttp = false;
+    if opt_size >= 2 {
+        let magic = read_u16_le(bytes, opt)?;
+        // DataDirectory[1] (Import Table) starts at +104 for PE32 (0x10B) or +120 for PE32+ (0x20B).
+        let import_dir_rel = match magic {
+            0x10B => Some(96 + 8),
+            0x20B => Some(112 + 8),
+            _ => None,
+        };
+        if let Some(rel) = import_dir_rel
+            && opt_size >= rel + 8
+        {
+            let import_rva = read_u32_le(bytes, opt + rel).unwrap_or(0);
+            if import_rva != 0
+                && let Some(mut desc_off) = rva_to_offset(bytes, sec_table, num_sections, import_rva)
+            {
+                // Cap at 512 descriptors to stay bounded even on malformed PE files.
+                for _ in 0..512 {
+                    let Some(name_rva) = read_u32_le(bytes, desc_off + 12) else { break };
+                    let orig_thunk = read_u32_le(bytes, desc_off).unwrap_or(0);
+                    let first_thunk = read_u32_le(bytes, desc_off + 16).unwrap_or(0);
+                    if name_rva == 0 && orig_thunk == 0 && first_thunk == 0 {
+                        break;
+                    }
+                    if name_rva != 0
+                        && let Some(name_off) = rva_to_offset(bytes, sec_table, num_sections, name_rva)
+                        && let Some(tail) = bytes.get(name_off..)
+                    {
+                        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len().min(256));
+                        if let Ok(dll_name) = std::str::from_utf8(&tail[..end])
+                            && dll_name.eq_ignore_ascii_case("winhttp.dll")
+                        {
+                            imports_winhttp = true;
+                            break;
+                        }
+                    }
+                    desc_off = desc_off.saturating_add(20);
+                }
+            }
+        }
+    }
+
+    Some(PeInfo { arch, imports_winhttp })
+}
+
+fn inspect_pe_file(path: &Path) -> Option<PeInfo> {
+    let bytes = std::fs::read(path).ok()?;
+    inspect_pe(&bytes)
+}
+
+/// Whether the running `winmac.exe` is an ARM64 / ARM64EC binary rather than x86_64 (Rosetta 2).
+fn host_is_arm64() -> bool {
+    if cfg!(target_arch = "aarch64") {
+        return true;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(info) = inspect_pe_file(&exe)
+    {
+        return matches!(info.arch, PeArch::Arm64 | PeArch::Arm64Ec);
+    }
+    false
+}
+
+fn force_arm64_mods() -> bool {
+    std::env::var("WINMAC_MODS_FORCE_ARM64")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+fn check_compat(path: &Path, pe: Option<PeInfo>, host_arm64: bool, force_arm64: bool) -> Compat {
+    let Some(pe) = pe else {
+        return Compat::Ok;
+    };
+    let lower_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if pe.arch == PeArch::X86 {
+        return Compat::Skip("32-bit x86 plugin cannot load into 64-bit winmac.exe".to_owned());
+    }
+
+    if host_arm64 {
+        if !force_arm64 {
+            if pe.imports_winhttp {
+                return Compat::Skip(
+                    "imports winhttp.dll (crashes ARM64EC Wine in rpcrt4.dll/secur32.dll); switch Runtime to Rosetta 2 in WinMac.app or set WINMAC_MODS_FORCE_ARM64=1".to_owned(),
+                );
+            }
+            if pe.arch == PeArch::X86_64 && KNOWN_X64_HOOK_MODS.contains(&lower_name.as_str()) {
+                return Compat::Skip(
+                    "x86_64 hook plugin writes x86_64 jmp bytes over ARM64EC code (0xc000001d); switch Runtime to Rosetta 2 in WinMac.app or set WINMAC_MODS_FORCE_ARM64=1".to_owned(),
+                );
+            }
+        }
+        if pe.arch == PeArch::X86_64 {
+            return Compat::Warn(
+                "x86_64 plugin under Native ARM64EC: data-patch mods may work, but hook-based mods require Rosetta 2"
+                    .to_owned(),
+            );
+        }
+        Compat::Ok
+    } else {
+        if matches!(pe.arch, PeArch::Arm64 | PeArch::Arm64Ec) {
+            return Compat::Skip(format!(
+                "{} plugin cannot load under x86_64 (Rosetta 2) winmac.exe; switch Runtime to Native ARM64",
+                pe.arch.label()
+            ));
+        }
+        Compat::Ok
+    }
 }
 
 #[cfg(windows)]
@@ -54,12 +273,25 @@ fn has_ext(path: &Path, ext: &str) -> bool {
 
 fn load_folders(
     folders: Vec<Vec<PathBuf>>,
+    mut inspect: impl FnMut(&Path) -> Option<PeInfo>,
+    host_arm64: bool,
+    force_arm64: bool,
     mut load: impl FnMut(&Path) -> Result<(), u32>,
     mut event: impl FnMut(ModEvent),
 ) {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
     let mut seen: HashSet<String> = HashSet::new();
-    let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
+    let mut load_one = |path: PathBuf, inspect: &mut dyn FnMut(&Path) -> Option<PeInfo>, event: &mut dyn FnMut(ModEvent)| -> bool {
+        match check_compat(&path, inspect(&path), host_arm64, force_arm64) {
+            Compat::Skip(reason) => {
+                event(ModEvent::Skipped(path, reason));
+                return false;
+            }
+            Compat::Warn(reason) => {
+                event(ModEvent::Warned(path.clone(), reason));
+            }
+            Compat::Ok => {}
+        }
         match load(&path) {
             Ok(()) => {
                 event(ModEvent::Loaded(path));
@@ -87,16 +319,16 @@ fn load_folders(
             if host.is_some() && has_ext(&path, "asi") {
                 waiting.push(path);
             } else if host.as_ref() == Some(&path) {
-                host_loaded = load_one(path, &mut event);
+                host_loaded = load_one(path, &mut inspect, &mut event);
             } else {
-                load_one(path, &mut event);
+                load_one(path, &mut inspect, &mut event);
             }
         }
         for asi in waiting {
             match &host {
                 Some(host) if host_loaded => event(ModEvent::LeftToHost { asi, host: host.clone() }),
                 _ => {
-                    load_one(asi, &mut event);
+                    load_one(asi, &mut inspect, &mut event);
                 }
             }
         }
@@ -123,6 +355,8 @@ pub fn load_mods() {
     if dirs.is_empty() {
         return;
     }
+    let arm64 = host_is_arm64();
+    let force = force_arm64_mods();
     let folders: Vec<Vec<PathBuf>> = dirs
         .iter()
         .filter_map(|dir| {
@@ -137,10 +371,18 @@ pub fn load_mods() {
             Some(files)
         })
         .collect();
-    load_folders(folders, load_library, |ev| match ev {
+    load_folders(folders, inspect_pe_file, arm64, force, load_library, |ev| match ev {
         ModEvent::Loaded(path) => {
             println!("mod            loaded {}", path.display());
-            tracing::info!(path = %path.display(), "mods: loaded");
+            tracing::info!(path = %path.display(), host_arm64 = arm64, "mods: loaded");
+        }
+        ModEvent::Warned(path, reason) => {
+            println!("mod            warning {}: {reason}", path.display());
+            tracing::warn!(path = %path.display(), %reason, "mods: compatibility warning");
+        }
+        ModEvent::Skipped(path, reason) => {
+            println!("mod            skipped {}: {reason}", path.display());
+            tracing::warn!(path = %path.display(), %reason, "mods: skipped incompatible plugin");
         }
         ModEvent::Failed(path, code) => {
             tracing::warn!(path = %path.display(), code, "mods: LoadLibraryW failed");
@@ -159,6 +401,86 @@ pub fn load_mods() {
 mod tests {
     use super::*;
 
+    fn synthetic_pe(machine: u16, import_dll: Option<&str>) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x600];
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_off = 0x80usize;
+        buf[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        buf[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        let coff = pe_off + 4;
+        buf[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
+        buf[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        let opt_size: u16 = 0xF0; // PE32+ optional header with 16 data dirs
+        buf[coff + 16..coff + 18].copy_from_slice(&opt_size.to_le_bytes());
+        let opt = coff + 20;
+        buf[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+        if import_dll.is_some() {
+            buf[opt + 120..opt + 124].copy_from_slice(&0x1000u32.to_le_bytes()); // import RVA
+            buf[opt + 124..opt + 128].copy_from_slice(&40u32.to_le_bytes());
+        }
+        let sec = opt + opt_size as usize;
+        buf[sec..sec + 6].copy_from_slice(b".rdata");
+        buf[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes()); // VirtualSize
+        buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        buf[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        buf[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes()); // PointerToRawData
+        if let Some(dll) = import_dll {
+            // Import descriptor at file offset 0x400 (RVA 0x1000), name at RVA 0x1040 (offset 0x440).
+            buf[0x400 + 12..0x400 + 16].copy_from_slice(&0x1040u32.to_le_bytes());
+            buf[0x400 + 16..0x400 + 20].copy_from_slice(&0x1080u32.to_le_bytes());
+            let name = dll.as_bytes();
+            buf[0x440..0x440 + name.len()].copy_from_slice(name);
+            buf[0x440 + name.len()] = 0;
+        }
+        buf
+    }
+
+    #[test]
+    fn inspect_pe_detects_arch_and_winhttp_import() {
+        let x64_winhttp = synthetic_pe(0x8664, Some("WINHTTP.dll"));
+        assert_eq!(
+            inspect_pe(&x64_winhttp),
+            Some(PeInfo { arch: PeArch::X86_64, imports_winhttp: true })
+        );
+        let x64_clean = synthetic_pe(0x8664, Some("kernel32.dll"));
+        assert_eq!(
+            inspect_pe(&x64_clean),
+            Some(PeInfo { arch: PeArch::X86_64, imports_winhttp: false })
+        );
+        let arm64 = synthetic_pe(0xAA64, None);
+        assert_eq!(
+            inspect_pe(&arm64),
+            Some(PeInfo { arch: PeArch::Arm64, imports_winhttp: false })
+        );
+    }
+
+    #[test]
+    fn arm64ec_host_skips_x64_hooks_and_winhttp_but_warns_generic_x64() {
+        let mut events = Vec::new();
+        let f = vec![
+            PathBuf::from("/m/vicehook.dll"),
+            PathBuf::from("/m/kerosene.asi"),
+            PathBuf::from("/m/vi_radio.dll"),
+            PathBuf::from("/m/thai_loc.dll"),
+        ];
+        load_folders(
+            vec![f],
+            |p| {
+                let winhttp = p.ends_with("vi_radio.dll");
+                Some(PeInfo { arch: PeArch::X86_64, imports_winhttp: winhttp })
+            },
+            true,
+            false,
+            |_| Ok(()),
+            |e| events.push(e),
+        );
+        assert!(events.iter().any(|e| matches!(e, ModEvent::Skipped(p, _) if p.ends_with("vicehook.dll"))));
+        assert!(events.iter().any(|e| matches!(e, ModEvent::Skipped(p, _) if p.ends_with("kerosene.asi"))));
+        assert!(events.iter().any(|e| matches!(e, ModEvent::Skipped(p, _) if p.ends_with("vi_radio.dll"))));
+        assert!(events.iter().any(|e| matches!(e, ModEvent::Warned(p, _) if p.ends_with("thai_loc.dll"))));
+        assert!(events.iter().any(|e| matches!(e, ModEvent::Loaded(p) if p.ends_with("thai_loc.dll"))));
+    }
+
     #[test]
     fn defers_asi_to_loaded_host_and_deduplicates_across_folders() {
         let f1 = vec![
@@ -168,7 +490,7 @@ mod tests {
         ];
         let f2 = vec![PathBuf::from("/b/helper.dll"), PathBuf::from("/b/extra.asi")];
         let mut events = Vec::new();
-        load_folders(vec![f1, f2], |_| Ok(()), |e| events.push(e));
+        load_folders(vec![f1, f2], |_| None, false, false, |_| Ok(()), |e| events.push(e));
         assert_eq!(
             events,
             vec![
@@ -189,6 +511,9 @@ mod tests {
         let mut events = Vec::new();
         load_folders(
             vec![f1],
+            |_| None,
+            false,
+            false,
             |p| if p.ends_with("vicehook.dll") { Err(126) } else { Ok(()) },
             |e| events.push(e),
         );

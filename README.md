@@ -9,6 +9,11 @@
 
 **This repository contains no game files, code or assets.** You need your own copy of the title. WinMac is not affiliated with or endorsed by any developer, publisher or platform holder. See [NOTICE](NOTICE).
 
+```text
+Contains code from WinMac by sahib453 and the WinMac contributors
+https://github.com/sahib453/WinMac
+```
+
 ---
 
 ## Documentation
