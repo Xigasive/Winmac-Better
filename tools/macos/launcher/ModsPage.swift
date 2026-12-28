@@ -14,8 +14,18 @@ struct ModPeInfo: Equatable {
     let arch: Arch
     let importsWinHttp: Bool
     let arm64ecSafe: Bool
+    let patchedWmac: Bool
+    let exportsVisePlugin: Bool
+    let importsViceHook: Bool
+    let importsGuardShim: Bool
+    let importsWinHttpShim: Bool
+    let importsD3D12OrDXGI: Bool
 
-    static let unknown = ModPeInfo(arch: .unknown, importsWinHttp: false, arm64ecSafe: false)
+    static let unknown = ModPeInfo(
+        arch: .unknown, importsWinHttp: false, arm64ecSafe: false, patchedWmac: false,
+        exportsVisePlugin: false, importsViceHook: false, importsGuardShim: false,
+        importsWinHttpShim: false, importsD3D12OrDXGI: false
+    )
 
     static func inspect(url: URL) -> ModPeInfo {
         guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
@@ -70,6 +80,19 @@ struct ModPeInfo: Equatable {
 
         var importsWinHttp = false
         var arm64ecSafe = false
+        var exportsVisePlugin = false
+        var importsViceHook = false
+        var importsGuardShim = false
+        var importsWinHttpShim = false
+        var importsD3D12OrDXGI = false
+        var patchedWmac = false
+        for i in 0..<Int(numSections) {
+            let s = secOff + i * 40
+            if s + 8 <= data.count {
+                let bytes = data[s..<(s + 8)].prefix { $0 != 0 }
+                if String(bytes: bytes, encoding: .ascii) == ".wmac" { patchedWmac = true }
+            }
+        }
         if let magic = u16(optOff) {
             let ddBase: Int? = (magic == 0x10B) ? 96 : (magic == 0x20B ? 112 : nil)
             if let ddBase {
@@ -82,7 +105,7 @@ struct ModPeInfo: Equatable {
                     let hi = u32(lcOff + 0xCC) ?? 0
                     if lo != 0 || hi != 0 { arch = .arm64ec }
                 }
-                // DataDirectory[0]: Export Table (check for ARM64EC-safe marker export).
+                // DataDirectory[0]: Export Table (check for ARM64EC-safe & VISE plugin markers).
                 if Int(optSize) >= ddBase + 8,
                    let expRva = u32(optOff + ddBase), expRva != 0,
                    let expOff = rvaToOffset(expRva),
@@ -95,14 +118,13 @@ struct ModPeInfo: Equatable {
                         let limit = min(data.count, nameOff + 128)
                         var end = nameOff
                         while end < limit && data[end] != 0 { end += 1 }
-                        if let name = String(bytes: data[nameOff..<end], encoding: .utf8),
-                           (name == "vicehook_arm64ec_safe" || name == "winmac_arm64ec_safe") {
-                            arm64ecSafe = true
-                            break
+                        if let name = String(bytes: data[nameOff..<end], encoding: .utf8) {
+                            if name == "vicehook_arm64ec_safe" || name == "winmac_arm64ec_safe" { arm64ecSafe = true }
+                            if name == "vise_plugin_init" { exportsVisePlugin = true }
                         }
                     }
                 }
-                // DataDirectory[1]: Import Table (check for winhttp.dll).
+                // DataDirectory[1]: Import Table (winhttp, shims, ViceHook, D3D12/DXGI).
                 let rel = ddBase + 8
                 if Int(optSize) >= rel + 8,
                    let impRva = u32(optOff + rel), impRva != 0,
@@ -116,10 +138,13 @@ struct ModPeInfo: Equatable {
                             let limit = min(data.count, nameOff + 256)
                             var end = nameOff
                             while end < limit && data[end] != 0 { end += 1 }
-                            if let name = String(bytes: data[nameOff..<end], encoding: .utf8),
-                               name.lowercased() == "winhttp.dll" {
-                                importsWinHttp = true
-                                break
+                            if let name = String(bytes: data[nameOff..<end], encoding: .utf8) {
+                                let low = name.lowercased()
+                                if low == "winhttp.dll" { importsWinHttp = true }
+                                if low == "vicehook.dll" { importsViceHook = true }
+                                if low == "wm_arm64_guard.dll" { importsGuardShim = true }
+                                if low == "wm_winhttp_stub.dll" { importsWinHttpShim = true }
+                                if low == "d3d12.dll" || low == "dxgi.dll" || low == "d3d11.dll" { importsD3D12OrDXGI = true }
                             }
                         }
                         desc += 20
@@ -127,7 +152,37 @@ struct ModPeInfo: Equatable {
                 }
             }
         }
-        return ModPeInfo(arch: arch, importsWinHttp: importsWinHttp, arm64ecSafe: arm64ecSafe)
+        return ModPeInfo(
+            arch: arch, importsWinHttp: importsWinHttp, arm64ecSafe: arm64ecSafe,
+            patchedWmac: patchedWmac, exportsVisePlugin: exportsVisePlugin,
+            importsViceHook: importsViceHook, importsGuardShim: importsGuardShim,
+            importsWinHttpShim: importsWinHttpShim, importsD3D12OrDXGI: importsD3D12OrDXGI
+        )
+    }
+}
+
+enum ModRunStatus: Equatable {
+    case verifiedOK(String)
+    case failed(String)
+    case skipped(String)
+    case missingDep(String)
+    case untested(String)
+
+    var badge: String {
+        switch self {
+        case .verifiedOK: return "Works"
+        case .failed: return "Failed"
+        case .skipped: return "Skipped"
+        case .missingDep: return "Missing Dep"
+        case .untested: return "Not Tested"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .verifiedOK(let s), .failed(let s), .skipped(let s), .missingDep(let s), .untested(let s):
+            return s
+        }
     }
 }
 
@@ -147,6 +202,8 @@ struct ModItem: Identifiable, Equatable {
     let size: Int64
     let modified: Date
     let pe: ModPeInfo
+    var runStatus: ModRunStatus = .untested("Launch once to verify runtime status.")
+    var extraWarning: String? = nil
 
     var id: String { url.path }
 
@@ -175,23 +232,41 @@ struct ModFolderSnapshot: Equatable {
     var exists = false
     var plugins: [ModItem] = []
     var extras: [URL] = []
+    var folderWarnings: [String] = []
+    var luauScripts = 0
+    var guardBlockedHooks = 0
+    var lastLogName: String?
 
     var activeCount: Int { plugins.filter(\.enabled).count }
     var disabledCount: Int { plugins.filter { !$0.enabled }.count }
+    var workingCount: Int {
+        plugins.filter { if case .verifiedOK = $0.runStatus { return $0.enabled }; return false }.count
+    }
+    var brokenCount: Int {
+        plugins.filter {
+            guard $0.enabled else { return false }
+            switch $0.runStatus {
+            case .failed, .skipped, .missingDep: return true
+            default: return false
+            }
+        }.count
+    }
 
-    static func scan(_ path: String) -> ModFolderSnapshot {
+    static func scan(_ path: String, winmacRoot: URL? = nil) -> ModFolderSnapshot {
         guard !path.isEmpty else { return ModFolderSnapshot() }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
             return ModFolderSnapshot()
         }
+        let fm = FileManager.default
         let folder = URL(fileURLWithPath: path)
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
-        let entries = (try? FileManager.default.contentsOfDirectory(
+        let entries = (try? fm.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
 
         var plugins: [ModItem] = []
         var extras: [URL] = []
+        let allFileNames = Set(entries.map { $0.lastPathComponent.lowercased() })
         for url in entries {
             let rv = try? url.resourceValues(forKeys: Set(keys))
             let isFile = rv?.isRegularFile ?? false
@@ -204,13 +279,159 @@ struct ModFolderSnapshot: Equatable {
                 extras.append(url)
             }
         }
+
+        var warnings: [String] = []
+        let hasViceHook = plugins.contains { $0.enabled && $0.displayName.lowercased() == "vicehook.dll" }
+        let hasViceLuau = plugins.contains { $0.enabled && $0.displayName.lowercased() == "viceluau.asi" }
+        let hasGuardShim = allFileNames.contains("wm_arm64_guard.dll")
+        let hasWinHttpShim = allFileNames.contains("wm_winhttp_stub.dll")
+
+        // Check mods/scripts/*.luau and require(...) library dependencies
+        var luauCount = 0
+        let scriptsDir = folder.appendingPathComponent("scripts")
+        let libDir = scriptsDir.appendingPathComponent("lib")
+        let libFiles = Set(((try? fm.contentsOfDirectory(atPath: libDir.path)) ?? []).map { $0.lowercased() })
+        var missingLibs = Set<String>()
+        if let scripts = try? fm.contentsOfDirectory(at: scriptsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for s in scripts where s.pathExtension.lowercased() == "luau" {
+                luauCount += 1
+                if let src = try? String(contentsOf: s, encoding: .utf8),
+                   let re = try? NSRegularExpression(pattern: #"require\s*\(\s*["']([A-Za-z0-9_./-]+)["']\s*\)"#) {
+                    for m in re.matches(in: src, range: NSRange(src.startIndex..., in: src)) {
+                        if let r = Range(m.range(at: 1), in: src) {
+                            let req = String(src[r])
+                            if !req.hasPrefix("@/") {
+                                let target = URL(fileURLWithPath: req).lastPathComponent.lowercased() + ".luau"
+                                if !libFiles.contains(target) { missingLibs.insert(target) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if luauCount > 0 && !hasViceLuau {
+            warnings.append("Found \(luauCount) .luau script(s) in mods/scripts/, but ViceLuau.asi is not installed — .luau scripts will not run yet.")
+        }
+        if !missingLibs.isEmpty {
+            warnings.append("Luau scripts require missing module(s) in mods/scripts/lib/: \(missingLibs.sorted().prefix(5).joined(separator: ", "))")
+        }
+
+        // Parse arm64_guard.log
+        var guardBlocked = 0
+        if let gText = try? String(contentsOf: folder.appendingPathComponent("arm64_guard.log"), encoding: .utf8) {
+            guardBlocked = gText.components(separatedBy: .newlines).filter { $0.contains("blocked VirtualProtect") }.count
+        }
+
+        // Parse ViceHook.log
+        let vhLogURL = folder.appendingPathComponent("ViceHook.log")
+        let vhLogDate = try? fm.attributesOfItem(atPath: vhLogURL.path)[.modificationDate] as? Date
+        var vhLoaded = Set<String>()
+        var vhFailed: [String: String] = [:]
+        var vhMetal = false
+        var vhInputBlock = false
+        if let vText = try? String(contentsOf: vhLogURL, encoding: .utf8) {
+            for line in vText.components(separatedBy: .newlines) {
+                if line.contains("winmac_overlay_*") && line.contains("Metal mode") { vhMetal = true }
+                if line.contains("winmac_input_set_mod_block") { vhInputBlock = true }
+                if let r = line.range(of: "plugin "), let end = line.range(of: " loaded", range: r.upperBound..<line.endIndex) {
+                    vhLoaded.insert(String(line[r.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespaces).lowercased())
+                }
+                if line.contains("  Loaded  ") {
+                    let n = line.components(separatedBy: "  Loaded  ").last?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+                    if !n.isEmpty { vhLoaded.insert(n) }
+                }
+                if line.contains("  Refused ") || line.contains("  Failed  ") || line.contains("  Skipped ") {
+                    for p in plugins where line.localizedCaseInsensitiveContains(p.displayName) {
+                        vhFailed[p.displayName.lowercased()] = line.trimmingCharacters(in: .whitespaces)
+                    }
+                }
+            }
+        }
+
+        // Parse latest bench-logs/winmac-*.log
+        var wmLoaded = Set<String>()
+        var wmSkipped: [String: String] = [:]
+        var wmFailed: [String: String] = [:]
+        var lastLogDate: Date?
+        var lastLogName: String?
+        if let root = winmacRoot {
+            let benchDir = root.appendingPathComponent("bench-logs")
+            if let logs = try? fm.contentsOfDirectory(at: benchDir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {
+                let winmacLogs = logs.filter { $0.lastPathComponent.hasPrefix("winmac-") && $0.pathExtension == "log" }
+                if let newest = winmacLogs.max(by: {
+                    let d1 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let d2 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return d1 < d2
+                }) {
+                    lastLogName = newest.lastPathComponent
+                    lastLogDate = try? newest.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                    if let text = try? String(contentsOf: newest, encoding: .utf8) {
+                        for line in text.components(separatedBy: .newlines) where line.contains("mods:") {
+                            let low = line.lowercased()
+                            for p in plugins {
+                                let fn = p.displayName.lowercased()
+                                guard low.contains(fn) else { continue }
+                                if low.contains("mods: loaded") { wmLoaded.insert(fn) }
+                                else if low.contains("mods: skipped") {
+                                    wmSkipped[fn] = (line.components(separatedBy: "reason=").last ?? line).trimmingCharacters(in: .whitespaces)
+                                } else if low.contains("mods: failed") {
+                                    wmFailed[fn] = line.trimmingCharacters(in: .whitespaces)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute per-plugin Work / Failed / Missing Dep status
+        let newestRun = [lastLogDate, vhLogDate].compactMap { $0 }.max()
+        for i in plugins.indices {
+            let p = plugins[i]
+            let fn = p.displayName.lowercased()
+            if p.pe.importsD3D12OrDXGI && fn != "vicehook.dll" {
+                plugins[i].extraWarning = "Uses D3D12/DXGI — custom D3D12 overlays won't draw on Metal."
+            }
+            if !p.enabled {
+                plugins[i].runStatus = .untested("Disabled (.disabled) — toggle on to load.")
+                continue
+            }
+            if p.pe.importsGuardShim && !hasGuardShim {
+                plugins[i].runStatus = .missingDep("Missing wm_arm64_guard.dll in mods/ — open WinMac Mod Patcher and click Install Shims.")
+            } else if p.pe.importsWinHttpShim && !hasWinHttpShim {
+                plugins[i].runStatus = .missingDep("Missing wm_winhttp_stub.dll in mods/ — open WinMac Mod Patcher and click Install Shims.")
+            } else if (p.pe.importsViceHook || p.pe.exportsVisePlugin) && !hasViceHook {
+                plugins[i].runStatus = .missingDep("Requires ViceHook.dll enabled in mods/ to load.")
+            } else if let err = wmFailed[fn] ?? vhFailed[fn] {
+                plugins[i].runStatus = .failed(err)
+            } else if let skip = wmSkipped[fn] {
+                plugins[i].runStatus = .skipped(skip)
+            } else if let runDate = newestRun, p.modified > runDate.addingTimeInterval(2) {
+                plugins[i].runStatus = .untested("Modified/patched after last run — launch once to verify it works.")
+            } else if wmLoaded.contains(fn) || vhLoaded.contains(fn) {
+                var msg = vhLoaded.contains(fn) ? "Loaded via ViceHook in last run" : "Loaded by WinMac in last run"
+                if fn == "vicehook.dll" && vhMetal {
+                    msg += vhInputBlock ? " · Metal Overlay + Input Block active" : " · Metal Overlay active"
+                } else if p.pe.importsGuardShim && guardBlocked > 0 {
+                    msg += " · Guard prevented \(guardBlocked) crash(es)"
+                }
+                plugins[i].runStatus = .verifiedOK(msg)
+            } else {
+                plugins[i].runStatus = .untested("Not recorded in latest game log yet — launch with Mods enabled to verify.")
+            }
+        }
+
         plugins.sort { a, b in
             if (a.kind == .asiHost) != (b.kind == .asiHost) { return a.kind == .asiHost }
             if a.enabled != b.enabled { return a.enabled }
             return a.displayName.localizedStandardCompare(b.displayName) == .orderedAscending
         }
         extras.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        return ModFolderSnapshot(exists: true, plugins: plugins, extras: extras)
+        return ModFolderSnapshot(
+            exists: true, plugins: plugins, extras: extras,
+            folderWarnings: warnings, luauScripts: luauCount,
+            guardBlockedHooks: guardBlocked, lastLogName: lastLogName
+        )
     }
 
     private static func parsePlugin(url: URL, lower: String, size: Int64, modified: Date) -> ModItem? {
@@ -290,6 +511,16 @@ struct ModsPage: View {
                 .background((isError ? warning : mint).opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             }
             if !s.settings.modsDir.isEmpty {
+                if !snapshot.folderWarnings.isEmpty {
+                    Panel(spacing: 6) {
+                        Label("Mod Dependency Warnings", systemImage: "exclamationmark.triangle.fill")
+                            .font(.headline)
+                            .foregroundStyle(warning)
+                        ForEach(snapshot.folderWarnings, id: \.self) { w in
+                            Text("• \(w)").font(.callout).foregroundStyle(.secondary).wraps()
+                        }
+                    }
+                }
                 pluginsCard
                 if !snapshot.extras.isEmpty {
                     extrasCard
@@ -306,7 +537,7 @@ struct ModsPage: View {
     }
 
     private func reload() {
-        snapshot = ModFolderSnapshot.scan(s.settings.modsDir)
+        snapshot = ModFolderSnapshot.scan(s.settings.modsDir, winmacRoot: root)
     }
 
     private func notify(_ text: String, error: Bool = false) {
@@ -632,12 +863,20 @@ struct ModsPage: View {
         }
     }
 
+    private func runBadgeColor(_ status: ModRunStatus) -> Color {
+        switch status {
+        case .verifiedOK: return mint
+        case .failed, .skipped, .missingDep: return warning
+        case .untested: return .secondary
+        }
+    }
+
     private func pluginRow(_ item: ModItem) -> some View {
         HStack(spacing: 12) {
             Circle()
-                .fill(item.enabled && s.settings.modsEnabled ? mint : Color.secondary.opacity(0.35))
+                .fill(item.enabled && s.settings.modsEnabled ? runBadgeColor(item.runStatus) : Color.secondary.opacity(0.35))
                 .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
                     Text(item.displayName)
                         .fontWeight(.medium)
@@ -646,21 +885,36 @@ struct ModsPage: View {
                     if item.pe.arch != .unknown {
                         Tag(item.pe.arch.rawValue, color: .secondary)
                     }
-                    if item.pe.arm64ecSafe {
+                    if item.pe.patchedWmac {
+                        Tag("Patched", color: mint)
+                    } else if item.pe.arm64ecSafe {
                         Tag("ARM64EC Safe", color: mint)
+                    }
+                    if item.enabled {
+                        Tag(item.runStatus.badge, color: runBadgeColor(item.runStatus))
                     }
                     if item.pe.importsWinHttp && !item.pe.arm64ecSafe {
                         Tag("winhttp.dll", color: warning)
                     }
                     if item.enabled && usingArm64Runtime && item.blocksOnArm64 {
-                        Tag("Needs Rosetta 2", color: warning)
+                        Tag("Needs Patch / Rosetta 2", color: warning)
                     } else if item.enabled && !usingArm64Runtime && item.blocksOnRosetta {
                         Tag("Needs ARM64", color: warning)
                     }
                     if !item.enabled { Tag("Disabled", color: warning) }
                 }
+                Text(item.runStatus.detail)
+                    .font(.caption)
+                    .foregroundStyle(runBadgeColor(item.runStatus) == warning ? warning : .secondary)
+                    .wraps()
+                if let extraWarn = item.extraWarning {
+                    Text("⚠ \(extraWarn)")
+                        .font(.caption2)
+                        .foregroundStyle(warning)
+                        .wraps()
+                }
                 Text("\(item.sizeText) · Updated \(item.modified.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(.secondary)
             }
             Spacer()
             Button {
