@@ -1844,6 +1844,8 @@ static void draw_panels(id<MTLRenderCommandEncoder> encoder, MTLViewport viewpor
     }
 }
 
+#include "mod-overlay.h" // 35
+
 // The frame-rate overlay of the last real frame, for the interpolated one.
 static struct fps_hud_uniform fg_hud_last;
 static int fg_hud_saved;
@@ -2818,6 +2820,7 @@ static NTSTATUS present(void *p)
                                     [ienc setFragmentBytes:&fg_hud_last length:sizeof(fg_hud_last) atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                                 }
+                                draw_mod_overlay(ienc, iviewport);
                                 draw_panels(ienc, iviewport);
                                 [ienc updateFence:fence afterStages:MTLRenderStageFragment];
                                 [ienc endEncoding];
@@ -2969,6 +2972,7 @@ static NTSTATUS present(void *p)
             [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
+        draw_mod_overlay(encoder, viewport);
         draw_panels(encoder, viewport);
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
@@ -9383,6 +9387,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     release_batch,
     anti_lag,
     advise_free,
+    mod_overlay_call,
 };
 OBJC
 /usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" $bridge_opt -g -fobjc-arc -fvisibility=hidden \

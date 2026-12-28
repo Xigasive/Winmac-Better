@@ -498,6 +498,42 @@ mod tests {
     }
 }
 
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn winmac_overlay_register(
+    cb: Option<winmac_gpu::mod_overlay::TickFn>,
+    user: *mut std::ffi::c_void,
+) -> i32 {
+    winmac_gpu::mod_overlay::register(cb, user)
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn winmac_overlay_create_texture(w: u32, h: u32, rgba: *const u8) -> u64 {
+    winmac_gpu::mod_overlay::create_texture(w, h, rgba)
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn winmac_overlay_destroy_texture(handle: u64) {
+    winmac_gpu::mod_overlay::destroy_texture(handle)
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn winmac_overlay_submit(
+    w: f32,
+    h: f32,
+    vtx: *const winmac_gpu::mod_overlay::Vert,
+    vtx_count: u32,
+    idx: *const u16,
+    idx_count: u32,
+    cmds: *const winmac_gpu::mod_overlay::Cmd,
+    cmd_count: u32,
+) {
+    winmac_gpu::mod_overlay::submit(w, h, vtx, vtx_count, idx, idx_count, cmds, cmd_count)
+}
+
 #[cfg(all(test, windows, target_env = "gnu", target_abi = "llvm", feature = "mimalloc"))]
 mod mimalloc_start_tests {
     unsafe extern "C" {

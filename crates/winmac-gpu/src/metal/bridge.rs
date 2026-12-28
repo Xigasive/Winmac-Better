@@ -63,6 +63,23 @@ pub(crate) enum Call {
     ReleaseBatch = 32,
     AntiLag = 33,
     AdviseFree = 34,
+    ModOverlay = 35,
+}
+
+/// Entry 35 (`mod_overlay_call`): mod overlay textures and triangle draw list.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ModOverlayArgs {
+    pub(crate) op: u64,
+    pub(crate) handle: u64,
+    pub(crate) w: u64,
+    pub(crate) h: u64,
+    pub(crate) ptr1: u64,
+    pub(crate) count1: u64,
+    pub(crate) ptr2: u64,
+    pub(crate) count2: u64,
+    pub(crate) ptr3: u64,
+    pub(crate) count3: u64,
 }
 
 /// One 64 KiB-aligned CPU-half range for entry 34 (`advise_free`).

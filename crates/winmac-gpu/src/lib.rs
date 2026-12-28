@@ -589,6 +589,9 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 #[cfg(any(windows, target_os = "macos"))]
 pub use winmac_pipeline::make_dir;
 
+#[cfg(windows)]
+pub use metal::mod_overlay;
+
 /// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (and
 /// optionally Mach real-time `THREAD_TIME_CONSTRAINT_POLICY`) via the Metal
 /// Unix bridge so real-time audio threads stay on performance cores.

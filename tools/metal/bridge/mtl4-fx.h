@@ -415,6 +415,79 @@ static inline uint64_t mtl4_pres_push(
     return tmp.gpuAddress;
 }
 
+static void mtl4_draw_mod_overlay(
+    id<MTL4RenderCommandEncoder> renc, id<MTL4ArgumentTable> at_v, id<MTL4ArgumentTable> at_f,
+    id<MTLBuffer> ubuf, size_t *uused, MTLViewport viewport,
+    NSMutableArray *retain, NSMutableArray **unres) API_AVAILABLE(macos(26.0))
+{
+    if (!mod_overlay_pipeline || !atomic_load_explicit(&mod_ov_active, memory_order_acquire)) return;
+    id<MTLBuffer> vb = nil, ib = nil;
+    uint32_t vc = 0, ic = 0, cc = 0;
+    float vw = 0.0f, vh = 0.0f;
+    struct mod_ov_cmd cmds[MOD_OV_MAX_CMD];
+    id<MTLTexture> texs[MOD_OV_MAX_CMD];
+    os_unfair_lock_lock(&mod_ov_lock);
+    vb = mod_ov_vbuf;
+    ib = mod_ov_ibuf;
+    vc = mod_ov_vtx_count;
+    ic = mod_ov_idx_count;
+    vw = mod_ov_vp_w;
+    vh = mod_ov_vp_h;
+    cc = mod_ov_cmd_count;
+    if (vb && ib && cc > 0 && vw > 0.0f && vh > 0.0f) {
+        memcpy(cmds, mod_ov_cmds, (size_t)cc * sizeof(struct mod_ov_cmd));
+        for (uint32_t i = 0; i < cc; i++) texs[i] = mod_ov_lookup_locked(cmds[i].texture);
+    } else {
+        cc = 0;
+    }
+    os_unfair_lock_unlock(&mod_ov_lock);
+    if (!cc) return;
+
+    if (retain) {
+        [retain addObject:vb];
+        [retain addObject:ib];
+    }
+    MTLScissorRect full = {
+        (NSUInteger)viewport.originX, (NSUInteger)viewport.originY,
+        (NSUInteger)viewport.width, (NSUInteger)viewport.height
+    };
+    float sx = (float)viewport.width / vw;
+    float sy = (float)viewport.height / vh;
+    [renc setRenderPipelineState:mod_overlay_pipeline];
+    [at_v setAddress:vb.gpuAddress atIndex:0];
+    [at_v setAddress:ib.gpuAddress atIndex:1];
+    for (uint32_t i = 0; i < cc; i++) {
+        const struct mod_ov_cmd *c = &cmds[i];
+        if (!c->elems || c->idx_offset >= ic || c->elems > ic - c->idx_offset || vc == 0) continue;
+        float cx1 = fmaxf(0.0f, c->x1 * sx);
+        float cy1 = fmaxf(0.0f, c->y1 * sy);
+        float cx2 = fminf((float)viewport.width, c->x2 * sx);
+        float cy2 = fminf((float)viewport.height, c->y2 * sy);
+        if (cx2 <= cx1 || cy2 <= cy1) continue;
+        MTLScissorRect sc = {
+            (NSUInteger)(viewport.originX + floorf(cx1)),
+            (NSUInteger)(viewport.originY + floorf(cy1)),
+            (NSUInteger)fmaxf(1.0f, ceilf(cx2 - cx1)),
+            (NSUInteger)fmaxf(1.0f, ceilf(cy2 - cy1)),
+        };
+        if (sc.x >= full.x + full.width || sc.y >= full.y + full.height) continue;
+        if (sc.x + sc.width > full.x + full.width) sc.width = full.x + full.width - sc.x;
+        if (sc.y + sc.height > full.y + full.height) sc.height = full.y + full.height - sc.y;
+        struct mod_ov_uniform u = { 1.0f / vw, 1.0f / vh, c->idx_offset, c->vtx_offset, texs[i] ? 1u : 0u, 0u, 0u, 0u };
+        uint64_t ua = mtl4_pres_push(ubuf, uused, &u, sizeof(u), retain, unres);
+        if (!ua) continue;
+        [renc setScissorRect:sc];
+        [at_v setAddress:ua atIndex:2];
+        [at_f setAddress:ua atIndex:2];
+        if (texs[i]) {
+            if (retain) [retain addObject:texs[i]];
+            [at_f setTexture:texs[i].gpuResourceID atIndex:0];
+        }
+        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:c->elems];
+    }
+    [renc setScissorRect:full];
+}
+
 static void mtl4_draw_panels(
     id<MTL4RenderCommandEncoder> renc, id<MTL4ArgumentTable> at_v, id<MTL4ArgumentTable> at_f,
     id<MTLBuffer> ubuf, size_t *uused, MTLViewport viewport,
@@ -1549,6 +1622,7 @@ static BOOL present_mtl4_body_impl(
                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
             }
         }
+        mtl4_draw_mod_overlay(ienc, at_v, at_f, iubuf, &iuused, iviewport, disp_i_retain, &disp_i_unres);
         mtl4_draw_panels(ienc, at_v, at_f, iubuf, &iuused, iviewport, disp_i_retain, &disp_i_unres);
         if (iscaled) {
             [ienc updateFence:mtl4_disp_fence afterEncoderStages:MTLStageFragment];
@@ -1715,6 +1789,7 @@ static BOOL present_mtl4_body_impl(
             [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
     }
+    mtl4_draw_mod_overlay(renc, at_v, at_f, rubuf, &ruused, viewport, real_retain, &real_unres);
     mtl4_draw_panels(renc, at_v, at_f, rubuf, &ruused, viewport, real_retain, &real_unres);
     if (scaled) {
         [renc updateFence:mtl4_disp_fence afterEncoderStages:MTLStageFragment];

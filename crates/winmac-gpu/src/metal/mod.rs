@@ -15,6 +15,8 @@ pub(crate) mod format;
 pub(crate) mod governor;
 #[cfg(windows)]
 pub(crate) mod memory;
+#[cfg(windows)]
+pub mod mod_overlay;
 pub(crate) mod mipcard;
 #[cfg(windows)]
 pub(crate) mod pages;
@@ -1351,6 +1353,8 @@ impl Metal {
         if crate::overlay::mac::wanted() || crate::live::pending() || crate::hdr::pending() {
             self.panels(p.size);
         }
+        // Registered external mod overlays (e.g. `winmac_overlay_register`), right before present.
+        mod_overlay::tick(p.window.unwrap_or(0), p.size.0 as u32, p.size.1 as u32);
         // `WINMAC_METAL_RT`: its counters' line, once a second.
         rt::tick();
         // `WINMAC_HEAP_PROFILE`: its lines, every ten seconds.

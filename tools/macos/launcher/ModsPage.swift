@@ -13,8 +13,9 @@ struct ModPeInfo: Equatable {
 
     let arch: Arch
     let importsWinHttp: Bool
+    let arm64ecSafe: Bool
 
-    static let unknown = ModPeInfo(arch: .unknown, importsWinHttp: false)
+    static let unknown = ModPeInfo(arch: .unknown, importsWinHttp: false, arm64ecSafe: false)
 
     static func inspect(url: URL) -> ModPeInfo {
         guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
@@ -42,7 +43,7 @@ struct ModPeInfo: Equatable {
               let optSize = u16(peOff + 20) else {
             return .unknown
         }
-        let arch: Arch
+        var arch: Arch
         switch machine {
         case 0x8664: arch = .x86_64
         case 0xAA64: arch = .arm64
@@ -68,31 +69,65 @@ struct ModPeInfo: Equatable {
         }
 
         var importsWinHttp = false
+        var arm64ecSafe = false
         if let magic = u16(optOff) {
-            let rel: Int? = (magic == 0x10B) ? (96 + 8) : (magic == 0x20B ? (112 + 8) : nil)
-            if let rel, Int(optSize) >= rel + 8,
-               let impRva = u32(optOff + rel), impRva != 0,
-               var desc = rvaToOffset(impRva) {
-                for _ in 0..<512 {
-                    guard let nameRva = u32(desc + 12) else { break }
-                    let origThunk = u32(desc) ?? 0
-                    let firstThunk = u32(desc + 16) ?? 0
-                    if nameRva == 0 && origThunk == 0 && firstThunk == 0 { break }
-                    if nameRva != 0, let nameOff = rvaToOffset(nameRva), nameOff < data.count {
-                        let limit = min(data.count, nameOff + 256)
+            let ddBase: Int? = (magic == 0x10B) ? 96 : (magic == 0x20B ? 112 : nil)
+            if let ddBase {
+                // DataDirectory[10]: LoadConfig CHPEMetadataPointer identifies ARM64EC PE32+ images.
+                if magic == 0x20B && arch == .x86_64 && Int(optSize) >= ddBase + 10 * 8 + 8,
+                   let lcRva = u32(optOff + ddBase + 10 * 8), lcRva != 0,
+                   let lcOff = rvaToOffset(lcRva),
+                   let lcSize = u32(lcOff), lcSize >= 0xD0 {
+                    let lo = u32(lcOff + 0xC8) ?? 0
+                    let hi = u32(lcOff + 0xCC) ?? 0
+                    if lo != 0 || hi != 0 { arch = .arm64ec }
+                }
+                // DataDirectory[0]: Export Table (check for ARM64EC-safe marker export).
+                if Int(optSize) >= ddBase + 8,
+                   let expRva = u32(optOff + ddBase), expRva != 0,
+                   let expOff = rvaToOffset(expRva),
+                   let numNames = u32(expOff + 24),
+                   let namesRva = u32(expOff + 32),
+                   let namesOff = rvaToOffset(namesRva) {
+                    for i in 0..<min(Int(numNames), 2048) {
+                        guard let nameRva = u32(namesOff + i * 4),
+                              let nameOff = rvaToOffset(nameRva), nameOff < data.count else { continue }
+                        let limit = min(data.count, nameOff + 128)
                         var end = nameOff
                         while end < limit && data[end] != 0 { end += 1 }
                         if let name = String(bytes: data[nameOff..<end], encoding: .utf8),
-                           name.lowercased() == "winhttp.dll" {
-                            importsWinHttp = true
+                           (name == "vicehook_arm64ec_safe" || name == "winmac_arm64ec_safe") {
+                            arm64ecSafe = true
                             break
                         }
                     }
-                    desc += 20
+                }
+                // DataDirectory[1]: Import Table (check for winhttp.dll).
+                let rel = ddBase + 8
+                if Int(optSize) >= rel + 8,
+                   let impRva = u32(optOff + rel), impRva != 0,
+                   var desc = rvaToOffset(impRva) {
+                    for _ in 0..<512 {
+                        guard let nameRva = u32(desc + 12) else { break }
+                        let origThunk = u32(desc) ?? 0
+                        let firstThunk = u32(desc + 16) ?? 0
+                        if nameRva == 0 && origThunk == 0 && firstThunk == 0 { break }
+                        if nameRva != 0, let nameOff = rvaToOffset(nameRva), nameOff < data.count {
+                            let limit = min(data.count, nameOff + 256)
+                            var end = nameOff
+                            while end < limit && data[end] != 0 { end += 1 }
+                            if let name = String(bytes: data[nameOff..<end], encoding: .utf8),
+                               name.lowercased() == "winhttp.dll" {
+                                importsWinHttp = true
+                                break
+                            }
+                        }
+                        desc += 20
+                    }
                 }
             }
         }
-        return ModPeInfo(arch: arch, importsWinHttp: importsWinHttp)
+        return ModPeInfo(arch: arch, importsWinHttp: importsWinHttp, arm64ecSafe: arm64ecSafe)
     }
 }
 
@@ -116,15 +151,15 @@ struct ModItem: Identifiable, Equatable {
     var id: String { url.path }
 
     var isKnownX64Hook: Bool {
-        pe.arch == .x86_64 && Self.knownX64HookMods.contains(displayName.lowercased())
+        pe.arch == .x86_64 && !pe.arm64ecSafe && Self.knownX64HookMods.contains(displayName.lowercased())
     }
 
     var blocksOnArm64: Bool {
-        pe.arch == .x86 || pe.importsWinHttp || isKnownX64Hook
+        pe.arch == .x86 || (!pe.arm64ecSafe && (pe.importsWinHttp || isKnownX64Hook))
     }
 
     var warnsOnArm64: Bool {
-        pe.arch == .x86_64 && !blocksOnArm64
+        pe.arch == .x86_64 && !pe.arm64ecSafe && !blocksOnArm64
     }
 
     var blocksOnRosetta: Bool {
@@ -565,7 +600,10 @@ struct ModsPage: View {
                     if item.pe.arch != .unknown {
                         Tag(item.pe.arch.rawValue, color: .secondary)
                     }
-                    if item.pe.importsWinHttp {
+                    if item.pe.arm64ecSafe {
+                        Tag("ARM64EC Safe", color: mint)
+                    }
+                    if item.pe.importsWinHttp && !item.pe.arm64ecSafe {
                         Tag("winhttp.dll", color: warning)
                     }
                     if item.enabled && usingArm64Runtime && item.blocksOnArm64 {

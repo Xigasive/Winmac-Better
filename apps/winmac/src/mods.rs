@@ -47,11 +47,12 @@ impl PeArch {
     }
 }
 
-/// Summary extracted from a plugin's PE header and import table.
+/// Summary extracted from a plugin's PE header, export table, and import table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PeInfo {
     pub(crate) arch: PeArch,
     pub(crate) imports_winhttp: bool,
+    pub(crate) arm64ec_safe: bool,
 }
 
 /// Compatibility verdict for one mod against the running `winmac.exe` host.
@@ -122,7 +123,7 @@ pub(crate) fn inspect_pe(bytes: &[u8]) -> Option<PeInfo> {
     let opt = coff + 20;
     let sec_table = opt.checked_add(opt_size)?;
 
-    let arch = match machine {
+    let mut arch = match machine {
         0x014C => PeArch::X86,
         0x8664 => PeArch::X86_64,
         0xAA64 => PeArch::Arm64,
@@ -131,48 +132,90 @@ pub(crate) fn inspect_pe(bytes: &[u8]) -> Option<PeInfo> {
     };
 
     let mut imports_winhttp = false;
+    let mut arm64ec_safe = false;
     if opt_size >= 2 {
         let magic = read_u16_le(bytes, opt)?;
-        // DataDirectory[1] (Import Table) starts at +104 for PE32 (0x10B) or +120 for PE32+ (0x20B).
-        let import_dir_rel = match magic {
-            0x10B => Some(96 + 8),
-            0x20B => Some(112 + 8),
+        // DataDirectory[0] (Export), [1] (Import), [10] (LoadConfig for ARM64EC CHPEMetadataPointer).
+        let dd_base = match magic {
+            0x10B => Some(96),
+            0x20B => Some(112),
             _ => None,
         };
-        if let Some(rel) = import_dir_rel
-            && opt_size >= rel + 8
-        {
-            let import_rva = read_u32_le(bytes, opt + rel).unwrap_or(0);
-            if import_rva != 0
-                && let Some(mut desc_off) = rva_to_offset(bytes, sec_table, num_sections, import_rva)
-            {
-                // Cap at 512 descriptors to stay bounded even on malformed PE files.
-                for _ in 0..512 {
-                    let Some(name_rva) = read_u32_le(bytes, desc_off + 12) else { break };
-                    let orig_thunk = read_u32_le(bytes, desc_off).unwrap_or(0);
-                    let first_thunk = read_u32_le(bytes, desc_off + 16).unwrap_or(0);
-                    if name_rva == 0 && orig_thunk == 0 && first_thunk == 0 {
-                        break;
-                    }
-                    if name_rva != 0
-                        && let Some(name_off) = rva_to_offset(bytes, sec_table, num_sections, name_rva)
-                        && let Some(tail) = bytes.get(name_off..)
-                    {
-                        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len().min(256));
-                        if let Ok(dll_name) = std::str::from_utf8(&tail[..end])
-                            && dll_name.eq_ignore_ascii_case("winhttp.dll")
-                        {
-                            imports_winhttp = true;
-                            break;
+        if let Some(base) = dd_base {
+            if magic == 0x20B && arch == PeArch::X86_64 && opt_size >= base + 10 * 8 + 8 {
+                let lc_rva = read_u32_le(bytes, opt + base + 10 * 8).unwrap_or(0);
+                if lc_rva != 0
+                    && let Some(lc_off) = rva_to_offset(bytes, sec_table, num_sections, lc_rva)
+                {
+                    let lc_size = read_u32_le(bytes, lc_off).unwrap_or(0);
+                    if lc_size >= 0xD0 {
+                        let lo = read_u32_le(bytes, lc_off + 0xC8).unwrap_or(0);
+                        let hi = read_u32_le(bytes, lc_off + 0xCC).unwrap_or(0);
+                        if lo != 0 || hi != 0 {
+                            arch = PeArch::Arm64Ec;
                         }
                     }
-                    desc_off = desc_off.saturating_add(20);
+                }
+            }
+            if opt_size >= base + 8 {
+                let exp_rva = read_u32_le(bytes, opt + base).unwrap_or(0);
+                if exp_rva != 0
+                    && let Some(exp_off) = rva_to_offset(bytes, sec_table, num_sections, exp_rva)
+                {
+                    let num_names = read_u32_le(bytes, exp_off + 24).unwrap_or(0).min(2048) as usize;
+                    let names_rva = read_u32_le(bytes, exp_off + 32).unwrap_or(0);
+                    if let Some(names_off) = rva_to_offset(bytes, sec_table, num_sections, names_rva) {
+                        for i in 0..num_names {
+                            let Some(name_rva) = read_u32_le(bytes, names_off + i * 4) else { break };
+                            if let Some(name_off) = rva_to_offset(bytes, sec_table, num_sections, name_rva)
+                                && let Some(tail) = bytes.get(name_off..)
+                            {
+                                let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len().min(128));
+                                if let Ok(sym) = std::str::from_utf8(&tail[..end])
+                                    && matches!(sym, "vicehook_arm64ec_safe" | "winmac_arm64ec_safe")
+                                {
+                                    arm64ec_safe = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let rel = base + 8;
+            if opt_size >= rel + 8 {
+                let import_rva = read_u32_le(bytes, opt + rel).unwrap_or(0);
+                if import_rva != 0
+                    && let Some(mut desc_off) = rva_to_offset(bytes, sec_table, num_sections, import_rva)
+                {
+                    // Cap at 512 descriptors to stay bounded even on malformed PE files.
+                    for _ in 0..512 {
+                        let Some(name_rva) = read_u32_le(bytes, desc_off + 12) else { break };
+                        let orig_thunk = read_u32_le(bytes, desc_off).unwrap_or(0);
+                        let first_thunk = read_u32_le(bytes, desc_off + 16).unwrap_or(0);
+                        if name_rva == 0 && orig_thunk == 0 && first_thunk == 0 {
+                            break;
+                        }
+                        if name_rva != 0
+                            && let Some(name_off) = rva_to_offset(bytes, sec_table, num_sections, name_rva)
+                            && let Some(tail) = bytes.get(name_off..)
+                        {
+                            let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len().min(256));
+                            if let Ok(dll_name) = std::str::from_utf8(&tail[..end])
+                                && dll_name.eq_ignore_ascii_case("winhttp.dll")
+                            {
+                                imports_winhttp = true;
+                                break;
+                            }
+                        }
+                        desc_off = desc_off.saturating_add(20);
+                    }
                 }
             }
         }
     }
 
-    Some(PeInfo { arch, imports_winhttp })
+    Some(PeInfo { arch, imports_winhttp, arm64ec_safe })
 }
 
 fn inspect_pe_file(path: &Path) -> Option<PeInfo> {
@@ -213,6 +256,9 @@ fn check_compat(path: &Path, pe: Option<PeInfo>, host_arm64: bool, force_arm64: 
     }
 
     if host_arm64 {
+        if pe.arm64ec_safe {
+            return Compat::Ok;
+        }
         if !force_arm64 {
             if pe.imports_winhttp {
                 return Compat::Skip(
@@ -440,17 +486,17 @@ mod tests {
         let x64_winhttp = synthetic_pe(0x8664, Some("WINHTTP.dll"));
         assert_eq!(
             inspect_pe(&x64_winhttp),
-            Some(PeInfo { arch: PeArch::X86_64, imports_winhttp: true })
+            Some(PeInfo { arch: PeArch::X86_64, imports_winhttp: true, arm64ec_safe: false })
         );
         let x64_clean = synthetic_pe(0x8664, Some("kernel32.dll"));
         assert_eq!(
             inspect_pe(&x64_clean),
-            Some(PeInfo { arch: PeArch::X86_64, imports_winhttp: false })
+            Some(PeInfo { arch: PeArch::X86_64, imports_winhttp: false, arm64ec_safe: false })
         );
         let arm64 = synthetic_pe(0xAA64, None);
         assert_eq!(
             inspect_pe(&arm64),
-            Some(PeInfo { arch: PeArch::Arm64, imports_winhttp: false })
+            Some(PeInfo { arch: PeArch::Arm64, imports_winhttp: false, arm64ec_safe: false })
         );
     }
 
@@ -467,7 +513,7 @@ mod tests {
             vec![f],
             |p| {
                 let winhttp = p.ends_with("vi_radio.dll");
-                Some(PeInfo { arch: PeArch::X86_64, imports_winhttp: winhttp })
+                Some(PeInfo { arch: PeArch::X86_64, imports_winhttp: winhttp, arm64ec_safe: false })
             },
             true,
             false,

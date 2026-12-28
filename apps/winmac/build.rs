@@ -36,7 +36,39 @@ use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    export_mod_overlay();
     replacements();
+}
+
+/// Export the `winmac_overlay_*` C ABI from `winmac.exe` so loaded mods can discover
+/// and draw overlays over the native Metal backend via `GetProcAddress(GetModuleHandleW(NULL), ...)`.
+fn export_mod_overlay() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let syms = [
+        "winmac_overlay_register",
+        "winmac_overlay_create_texture",
+        "winmac_overlay_destroy_texture",
+        "winmac_overlay_submit",
+    ];
+    if env == "msvc" {
+        for s in syms {
+            println!("cargo:rustc-link-arg=/EXPORT:{s}");
+        }
+    } else if let Ok(out_dir) = std::env::var("OUT_DIR") {
+        let def_path = PathBuf::from(out_dir).join("winmac_overlay.def");
+        let mut content = String::from("EXPORTS\n");
+        for s in syms {
+            content.push_str("    ");
+            content.push_str(s);
+            content.push('\n');
+        }
+        if std::fs::write(&def_path, content).is_ok() {
+            println!("cargo:rustc-link-arg={}", def_path.display());
+        }
+    }
 }
 
 /// A replacement's stage names and dxc's target profiles.
