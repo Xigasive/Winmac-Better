@@ -295,14 +295,21 @@ fn check_compat(path: &Path, pe: Option<PeInfo>, host_arm64: bool, force_arm64: 
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        fn LoadLibraryExW(
+            name: *const u16,
+            file: *mut std::ffi::c_void,
+            flags: u32,
+        ) -> *mut std::ffi::c_void;
         fn GetLastError() -> u32;
     }
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: a NUL-terminated UTF-16 path; the module stays loaded for the process.
-    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    // SAFETY: NUL-terminated UTF-16 absolute path; LOAD_WITH_ALTERED_SEARCH_PATH lets
+    // patched plugins resolve companion DLLs (e.g. wm_arm64_guard.dll, ViceHook.dll)
+    // located in the same mods/ folder instead of failing with ERROR_MOD_NOT_FOUND (126).
+    let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if handle.is_null() {
         // SAFETY: plain query of this thread's last error.
         Err(unsafe { GetLastError() })
@@ -330,7 +337,10 @@ fn load_folders(
 ) {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
     let mut seen: HashSet<String> = HashSet::new();
-    let mut load_one = |path: PathBuf, inspect: &mut dyn FnMut(&Path) -> Option<PeInfo>, event: &mut dyn FnMut(ModEvent)| -> bool {
+    let mut load_one = |path: PathBuf,
+                        inspect: &mut dyn FnMut(&Path) -> Option<PeInfo>,
+                        load: &mut dyn FnMut(&Path) -> Result<(), u32>,
+                        event: &mut dyn FnMut(ModEvent)| -> bool {
         match check_compat(&path, inspect(&path), host_arm64, force_arm64) {
             Compat::Skip(reason) => {
                 event(ModEvent::Skipped(path, reason));
@@ -354,6 +364,19 @@ fn load_folders(
     };
     for mut files in folders {
         files.sort();
+        // Pre-load runtime helper shims first (e.g. wm_arm64_guard.dll, wm_winhttp_stub.dll)
+        // so patched .dll/.asi plugins and plugin hosts always find them already in memory.
+        for path in &files {
+            if let Some(name) = lower(path)
+                && HELPER_SHIMS.contains(&name.as_str())
+                && seen.insert(name)
+            {
+                match load(path) {
+                    Ok(()) => tracing::info!(path = %path.display(), "mods: preloaded runtime shim"),
+                    Err(code) => tracing::warn!(path = %path.display(), code, "mods: failed to preload runtime shim"),
+                }
+            }
+        }
         let host = files
             .iter()
             .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
@@ -371,16 +394,16 @@ fn load_folders(
             if host.is_some() && has_ext(&path, "asi") {
                 waiting.push(path);
             } else if host.as_ref() == Some(&path) {
-                host_loaded = load_one(path, &mut inspect, &mut event);
+                host_loaded = load_one(path, &mut inspect, &mut load, &mut event);
             } else {
-                load_one(path, &mut inspect, &mut event);
+                load_one(path, &mut inspect, &mut load, &mut event);
             }
         }
         for asi in waiting {
             match &host {
                 Some(host) if host_loaded => event(ModEvent::LeftToHost { asi, host: host.clone() }),
                 _ => {
-                    load_one(asi, &mut inspect, &mut event);
+                    load_one(asi, &mut inspect, &mut load, &mut event);
                 }
             }
         }
