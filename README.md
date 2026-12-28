@@ -16,9 +16,11 @@ https://github.com/sahib453/WinMac
 
 ---
 
-## WinMac-Better optimizations (Apple Silicon M1–M5)
+## Winmac-Better.V.0.1 (Community Fork for Apple Silicon M1–M5)
 
-This fork builds on WinMac with cross-chip performance, memory, latency, HUD, and mod-compatibility upgrades designed to scale automatically across **Apple M1, M2, M3, M4, and M5** Macs (16 GB to 64 GB+, macOS 15 and macOS 26+):
+**Thank you to sahib453 and all WinMac contributors** for building the native Metal backend, ARM64EC runtime, and macOS compatibility layer that make this project possible! This modified community fork builds directly on [sahib453/WinMac](https://github.com/sahib453/WinMac) under GPL-3.0-or-later (see [NOTICE](NOTICE)).
+
+This release adds cross-chip performance, memory, latency, HUD, launcher, and mod-compatibility upgrades designed to scale across **Apple M1, M2, M3, M4, and M5** Macs (16 GB to 64 GB+, macOS 15 and macOS 26+):
 
 | Feature | Applies to | What it does |
 |---|---|---|
@@ -26,10 +28,11 @@ This fork builds on WinMac with cross-chip performance, memory, latency, HUD, an
 | **Sub-step `MADV_FREE_REUSABLE` pager reclaim + auto 16 GB stream cap** | All Macs (auto stream cap on ≤ 16 GB only; measured on M4 16 GB only) | Returns freed 64 KiB pager chunks to macOS immediately via `MADV_FREE_REUSABLE`, evicts cold lazy wraps, and caps the title stream pool to 3200 MB on 16 GB Macs while leaving 24 GB+ Macs at full capacity. |
 | **Dual-queue pre-input Anti-Lag (`WINMAC_ANTI_LAG`) + Fresh Poll (`WINMAC_INPUT_FRESH`)** | All Macs on native Metal (measured on Apple family 9 / M4 only; untested on M1/M2/M3/M5) | Calibrates pre-input wait against GPU completion and polls controllers/mouse/keyboard right after release, cutting input-to-screen latency without starving GPU utilization. |
 | **Custom Metal 4 Frame Interpolator (`WINMAC_METALFX_FG_OWN`)** | Apple family 9–10 (M3/M4/M5) on macOS 26+ (measured on M4 only; untested on M3/M5; skipped on M1/M2 & macOS 15) | Lightweight native Metal 4 compute frame interpolator (~1.6–1.9 ms faster GPU time and lower VRAM than MetalFX FG). |
-| **Native Metal Mod Overlay API (`winmac_overlay_*`)** | All Macs (Metal 3 & Metal 4, Rosetta 2 & ARM64EC) | Exports `winmac_overlay_register`, `winmac_overlay_create_texture`, `winmac_overlay_destroy_texture`, and `winmac_overlay_submit` so mod menus render directly over native Metal presents (zero overhead when idle). |
-| **Native Mod Input Blocking (`winmac_input_set_mod_block`)** | All Macs (Rosetta 2 & ARM64EC) | Lets mods block menu keys, mouse clicks, and controller navigation buttons (Xbox and PlayStation/DualSense) from leaking into the game without inline-hooking ARM64EC Wine DLLs, with a 500 ms auto-expiry safety guard. |
-| **ARM64EC / `winhttp.dll` Mod Compatibility Guard + Runtime Switcher** | All Macs (macOS 27+ ARM64EC & Rosetta 2) | Scans `.dll`/`.asi` PE headers (`CHPEMetadataPointer`, imports, and `arm64ec_safe` exports) in both the loader and **WinMac.app → Mods**, warning or skipping incompatible x86_64 hook / `winhttp.dll` plugins before they can crash with `0xc000001d`, with a one-click **Rosetta 2 ↔ Native ARM64** toggle. |
-| **Upgraded in-game HUD** | All Macs | 64-frame sparkline graph, active DRAM footprint, background CPU die temperature, and low-overhead anomaly alerts. |
+| **Experimental RT Lite (`RAYS=lite`)** | Apple family 9–10 (measured on M4 Air 16 GB: ~20.8 fps at 1080p Balanced, peak 8.70 GiB Metal RAM; faster at 936p/720p) | Keeps hardware ray-traced lighting, shadows, probes, and radiance cache while skipping `CS_RaytraceVBuffer_*` reflection passes via `WINMAC_RAY_EMPTY_PROGRAMS=reflections`. |
+| **Built-in ARM64EC Mod Patcher + Named Mod Folders (`mods/packs/`)** | All Macs (macOS 27+ ARM64EC & Rosetta 2) | Patch x86_64 `.dll`/`.asi` plugins directly inside **WinMac.app → Mods** with bundled runtime shims (`wm_arm64_guard.dll`, `wm_winhttp_stub.dll`), automatic `.orig.bak` backups, runtime Work/Fail log health checks, and organized per-mod named folders. |
+| **Native Mod Overlay API (`winmac_overlay_*`) & F10 Mod Key Block** | All Macs (Metal 3 & Metal 4, Rosetta 2 & ARM64EC) | Exports native Metal overlay hooks, native `winmac_input_set_mod_block`, and a live **F10 → Controls → Block mod-overlap keys** (`off` / `hotkeys` / `menu` / `all`) toggle so ViceHook/mod menu keys never leak into gameplay. |
+| **Launch Progress Bar & Zero-Lag Async Launcher UI** | All Macs | Real-time milestone progress bar (Wine → Shaders → Mods → Metal → In Game) with all disk/mod/log scans moved off the main thread. |
+| **Upgraded in-game HUD + Session FPS Tracker** | All Macs | 64-frame sparkline graph, active DRAM footprint, background CPU die temperature, and automatic post-session FPS/hitch/RAM comparisons. |
 
 > **Community testing note:** Memory, latency, and custom Metal 4 frame generation changes were measured on an **Apple M4 (Apple family 9, 16 GB)**. Reports from **M1, M2, M3, and M5** Macs are welcome so `switches.json` can record verified results per family.
 

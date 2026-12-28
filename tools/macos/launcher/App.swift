@@ -6,7 +6,7 @@ struct WinMacApp: App {
     @StateObject private var session = Session()
     @StateObject private var updater = Updater()
     var body: some Scene {
-        Window("WinMac-Better", id: "main") {
+        Window("Winmac-Better.V.0.1", id: "main") {
             Launcher(s: session, updater: updater)
                 .onAppear { if !session.profile.isolated { updater.check() } }
                 .frame(minWidth: 1020, minHeight: 660)
@@ -27,7 +27,7 @@ struct WinMacApp: App {
             CommandGroup(after: .appInfo) {
                 Button(updater.checking ? "Checking for Updates…" : "Check for Updates…") {
                     updater.check(manual: true)
-                    NSApp.windows.first { $0.title == "WinMac-Better" }?.makeKeyAndOrderFront(nil)
+                    NSApp.windows.first { $0.title == "Winmac-Better.V.0.1" }?.makeKeyAndOrderFront(nil)
                 }.disabled(updater.checking || updater.installing)
             }
         }
@@ -145,10 +145,10 @@ struct Launcher: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text("WinMac-Better").font(.headline.weight(.bold)).foregroundStyle(.white).lineLimit(1)
+                    Text("Winmac-Better.V.0.1").font(.headline.weight(.bold)).foregroundStyle(.white).lineLimit(1)
                 }
                 if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
-                    Text("v\(version) · ARM64 Metal").font(.caption2.weight(.medium)).foregroundStyle(mint.opacity(0.85))
+                    Text("Based on WinMac v\(version) · ARM64 Metal").font(.caption2.weight(.medium)).foregroundStyle(mint.opacity(0.85))
                 }
             }
             Spacer(minLength: 0)
@@ -362,6 +362,17 @@ struct Launcher: View {
                     Button("Mac guide") { openFile("docs/macos.md") }
                     Button("Tuning guide") { openFile("docs/tuning.md") }
                     Button("Open the log") { page = .log }
+                }
+            }
+            Heading("Credits & Acknowledgements")
+            Panel {
+                Text("**Winmac-Better.V.0.1** is a community fork built on top of **WinMac** by **sahib453** and the **WinMac contributors**.")
+                    .wraps()
+                Text("A huge thank you to **sahib453** and all **WinMac contributors** for making the native Metal backend, ARM64EC runtime, and macOS compatibility layer possible! Licensed under GPL-3.0-or-later (see NOTICE).")
+                    .font(.callout).foregroundStyle(.secondary).wraps()
+                HStack(spacing: 10) {
+                    Link("Original WinMac on GitHub ↗", destination: URL(string: "https://github.com/sahib453/WinMac")!)
+                    Button("Open NOTICE") { openFile("NOTICE") }
                 }
             }
             Heading("Community")

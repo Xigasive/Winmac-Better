@@ -972,6 +972,20 @@ pub fn set_mod_block(flags: u32, vk_mask: Option<[u64; 4]>, pad_hold: u32) {
     mod_block::set(flags, vk_mask, pad_hold);
 }
 
+/// F10 menu toggle (`mod_key_block` in `settings.ini`) that prevents keys
+/// overlapping with ViceHook / mod menus from leaking into the game:
+/// - `0`: off (normal gameplay input; native `set_mod_block` still works)
+/// - `1`: `hotkeys` (blocks F4, F5, Insert, `~`, Arrows, and Numpad 0–9)
+/// - `2`: `menu` (also blocks Enter, Backspace, mouse clicks, and pad D-pad/A/B)
+/// - `3`: `all` (blocks all game keyboard, mouse, and pad input; F10 still works)
+pub fn set_f10_mod_key_block(mode: u8) {
+    mod_block::set_f10_mode(mode);
+}
+
+pub fn f10_mod_key_block() -> u8 {
+    mod_block::f10_mode()
+}
+
 mod mod_block {
     use super::*;
     use std::sync::atomic::AtomicU64;
@@ -989,6 +1003,7 @@ mod mod_block {
     const PAD_NAV_BITS: u32 = UP | DOWN | LEFT | RIGHT | A | B;
     const EXPIRY_US: u64 = 500_000;
 
+    static F10_MODE: AtomicU8 = AtomicU8::new(0);
     static FLAGS: AtomicU32 = AtomicU32::new(0);
     static VK: [AtomicU64; 4] = [
         AtomicU64::new(0),
@@ -998,6 +1013,28 @@ mod mod_block {
     ];
     static PAD_HOLD: AtomicU32 = AtomicU32::new(0);
     static AT_US: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn set_f10_mode(mode: u8) {
+        F10_MODE.store(mode.min(3), Ordering::Release);
+    }
+
+    pub(super) fn f10_mode() -> u8 {
+        F10_MODE.load(Ordering::Acquire)
+    }
+
+    fn is_mod_overlap_vk(vk: u8, include_confirm_back: bool) -> bool {
+        match vk {
+            // F4 (ViceMenu), F5 (Mod SDK), Insert (reload), ~ / OEM_3 / OEM_102 (console)
+            0x73 | 0x74 | 0x2D | 0xC0 | 0xE2 => true,
+            // Arrow keys (menu navigation overlapping in-game D-pad / phone)
+            0x25..=0x28 => true,
+            // Numpad 0..9 (trainer / mod menu keys)
+            0x60..=0x69 => true,
+            // Enter & Backspace in menu mode
+            0x0D | 0x08 if include_confirm_back => true,
+            _ => false,
+        }
+    }
 
     pub(super) fn set(flags: u32, vk_mask: Option<[u64; 4]>, pad_hold: u32) {
         let mask = vk_mask.unwrap_or([0; 4]);
@@ -1016,11 +1053,13 @@ mod mod_block {
     }
 
     pub(super) fn mouse_blocked() -> bool {
-        active_at(now()) && (FLAGS.load(Ordering::Relaxed) & (BLOCK_MOUSE | BLOCK_MOUSE_POINTER)) != 0
+        f10_mode() >= 2
+            || (active_at(now()) && (FLAGS.load(Ordering::Relaxed) & (BLOCK_MOUSE | BLOCK_MOUSE_POINTER)) != 0)
     }
 
     pub(super) fn pointer_blocked() -> bool {
-        active_at(now()) && (FLAGS.load(Ordering::Relaxed) & BLOCK_MOUSE_POINTER) != 0
+        f10_mode() >= 3
+            || (active_at(now()) && (FLAGS.load(Ordering::Relaxed) & BLOCK_MOUSE_POINTER) != 0)
     }
 
     /// Maps standard XInput `wButtons` bits (lower 16 bits, excluding Start/MENU)
@@ -1056,6 +1095,32 @@ mod mod_block {
         keys: &mut Vec<KeyState>,
         mouse: &mut PadState,
     ) {
+        let mode = f10_mode();
+        if mode == 1 || mode == 2 {
+            keys.retain(|k| !is_mod_overlap_vk(k.virtual_key, mode == 2));
+            if mode == 2 {
+                for pad in pads.iter_mut().flatten() {
+                    pad.buttons &= !PAD_NAV_BITS;
+                }
+                mouse.buttons = 0;
+                mouse.left_trigger = 0.0;
+                mouse.right_trigger = 0.0;
+            }
+        } else if mode >= 3 {
+            keys.clear();
+            for pad in pads.iter_mut().flatten() {
+                pad.buttons = 0;
+                pad.left_trigger = 0.0;
+                pad.right_trigger = 0.0;
+                pad.left_x = 0.0;
+                pad.left_y = 0.0;
+                pad.right_x = 0.0;
+                pad.right_y = 0.0;
+            }
+            *mouse = PadState::default();
+            return;
+        }
+
         if !active_at(current_us) {
             return;
         }

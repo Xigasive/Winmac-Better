@@ -52,6 +52,9 @@ pub enum Target {
     StickSensitivity(Stick),
     /// Physical gamepad stick response curve (0 linear, 1 quadratic).
     StickCurve(Stick),
+    /// F10 toggle to block keys that overlap with ViceHook / mod menus
+    /// (`crate::modules::gameinput::set_f10_mod_key_block`: 0 off, 1 hotkeys, 2 menu, 3 all).
+    ModKeyBlock,
     /// Options for the native Apple GameController route.
     DualSense(Feedback),
     TestSpeaker,
@@ -525,6 +528,15 @@ pub const SETTINGS: &[Setting] = &[
         about: "With no weapon out, the left button also presses X, the fight button.",
         target: Target::Control(Control::ClickFights),
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "mod_key_block",
+        page: Page::Controls,
+        label: "Block mod-overlap keys",
+        about: "Stops keys used by ViceHook / mod menus from leaking into the game. hotkeys: blocks F4/F5/Ins/~/Arrows/Numpad. menu: also blocks Enter/Backspace/clicks/pad nav. all: pauses game input for mods (F10 still opens this menu).",
+        target: Target::ModKeyBlock,
+        choices: &[c("off", 0.0), c("hotkeys", 1.0), c("menu", 2.0), c("all", 3.0)],
         when: When::Now,
     },
     Setting {

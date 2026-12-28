@@ -1218,7 +1218,7 @@ enum SessionHistory {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm"
         var lines: [String] = [
-            "# WinMac-Better Session FPS & Memory Comparison Log",
+            "# Winmac-Better.V.0.1 Session FPS & Memory Comparison Log",
             "# Generated automatically after each run (toggle in Play or Settings -> While you play).",
             ""
         ]

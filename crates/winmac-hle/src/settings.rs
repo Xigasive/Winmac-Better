@@ -79,7 +79,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
     use options::Control as C;
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let raw = match def.target {
-        Target::DualSense(_) | Target::TestSpeaker | Target::SaveAndExit | Target::StickSensitivity(_) | Target::StickCurve(_) => return None,
+        Target::DualSense(_) | Target::TestSpeaker | Target::SaveAndExit | Target::StickSensitivity(_) | Target::StickCurve(_) | Target::ModKeyBlock => return None,
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
@@ -263,6 +263,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::StickCurve(stick) => {
             crate::modules::gameinput::sticks::set_quadratic(stick, number.is_some_and(|v| v != 0));
         }
+        Target::ModKeyBlock => {
+            crate::modules::gameinput::set_f10_mod_key_block(number.unwrap_or(0) as u8);
+        }
         Target::DualSense(control) => {
             if std::env::var("WINMAC_DUALSENSE_FEEDBACK").as_deref() != Ok("0") {
                 winmac_gpu::dualsense::ask(control, number);
@@ -317,6 +320,12 @@ fn ours_status(target: Target) -> String {
             "Stripped / disabled (takes effect on next launch).".to_owned()
         },
         Target::MotionBlur(_) => "Applied to the title's frame settings.".to_owned(),
+        Target::ModKeyBlock => match crate::modules::gameinput::f10_mod_key_block() {
+            1 => "Hotkeys: F4, F5, Insert, ~, Arrows and Numpad are blocked from the game.".to_owned(),
+            2 => "Menu: mod hotkeys, Arrows, Numpad, Enter, Backspace, clicks and pad nav are blocked.".to_owned(),
+            3 => "All: game keyboard, mouse and pad input paused for mods (press F10 to turn off).".to_owned(),
+            _ => "Off: normal gameplay input (native mod bridge still works).".to_owned(),
+        },
         Target::Hdr(winmac_gpu::hdr::Tune::Output) => {
             use winmac_gpu::hdr::Standing;
             match (winmac_gpu::hdr::standing(), winmac_gpu::hdr::wanted()) {
