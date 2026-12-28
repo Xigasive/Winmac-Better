@@ -9,7 +9,9 @@ bundle=WinMac.app/Contents
 work=target/launcher
 mkdir -p "$bundle/MacOS" "$bundle/Resources" "$work/WinMac.iconset"
 export CLANG_MODULE_CACHE_PATH="$PWD/target/launcher-cache"
-swiftc -target arm64-apple-macosx15.0 -O "$src"/{Launch,Bindings,Controls,Update,Session,Style,SetupGuide,DualSense,App,CommunityModel,Community,Catalogue,ConfigFacts,Engine,SetupSteps,BenchmarkModel,BenchmarksPage,ModsPage,OpenApps,PlayPage,SettingsPage,SwitchesPage}.swift -o "$work/WinMac"
+swiftc -target arm64-apple-macosx15.0 -O "$src"/{Launch,Bindings,Controls,Update,Session,Style,SetupGuide,DualSense,App,CommunityModel,Community,Catalogue,ConfigFacts,Engine,SetupSteps,BenchmarkModel,BenchmarksPage,ModPatcher,ModsPage,OpenApps,PlayPage,SettingsPage,SwitchesPage}.swift -o "$work/WinMac"
+# Build the lightweight ARM64EC runtime mod shims directly into WinMac.app/Contents/Resources/shims.
+sh tools/macos/build-mod-shims.sh "$bundle/Resources/shims"
 swift "$src/Icon.swift" "$work/WinMac.iconset"
 iconutil -c icns "$work/WinMac.iconset" -o "$bundle/Resources/WinMac.icns"
 # The switch descriptions and the chip table. `cargo test -p xtask` keeps the first complete.

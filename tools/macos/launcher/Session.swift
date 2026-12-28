@@ -11,12 +11,143 @@ WinMac translates shaders from the game’s shader pack before play, pre-warming
 To avoid in-game pipeline stutters altogether, use Settings → Speed and memory → Prepare all (or select All pipelines before launch) to prebuild the full Metal pipeline archive outside the game.
 """
 
+struct LaunchProgress: Equatable {
+    var fraction: Double = 0.0
+    var stage: String = "Idle"
+    var detail: String = ""
+    var isLive: Bool = false
+    var startedAt: Date?
+    var elapsedSeconds: Int = 0
+    var loadedMods: Int = 0
+    var liveFps: Double?
+
+    var elapsedText: String {
+        let m = elapsedSeconds / 60
+        let sec = elapsedSeconds % 60
+        return String(format: "%02d:%02d", m, sec)
+    }
+
+    var percentText: String {
+        "\(Int((min(max(fraction, 0), 1) * 100).rounded()))%"
+    }
+
+    mutating func resetForStart(setup: Bool, benchmarking: Bool) {
+        fraction = setup ? 0.08 : 0.06
+        stage = setup ? "Starting setup…" : (benchmarking ? "Starting benchmark…" : "Starting WinMac & Wine…")
+        detail = setup ? "Checking tools and environment" : "Preparing Wine prefix and launch switches"
+        isLive = false
+        startedAt = Date()
+        elapsedSeconds = 0
+        loadedMods = 0
+        liveFps = nil
+    }
+
+    mutating func consume(newLines: String, setup: Bool) {
+        let lines = newLines.components(separatedBy: .newlines)
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+
+            if setup {
+                if line.contains("Installing") || line.contains("Downloading") {
+                    if fraction < 0.35 { fraction = 0.35 }
+                    stage = "Downloading / installing components…"
+                    detail = String(line.prefix(96))
+                } else if line.contains("Building") || line.contains("Compiling") {
+                    if fraction < 0.65 { fraction = 0.65 }
+                    stage = "Building components…"
+                    detail = String(line.prefix(96))
+                } else if line.contains("Finished") || line.contains("complete") || line.contains("installed") {
+                    if fraction < 0.90 { fraction = 0.90 }
+                    stage = "Finalizing setup…"
+                    detail = String(line.prefix(96))
+                }
+                continue
+            }
+
+            if line.contains("Compiling ") && !isLive {
+                if fraction < 0.18 { fraction = 0.18 }
+                stage = "Building WinMac binary…"
+                detail = String(line.prefix(88))
+            } else if line.contains("Finished `release`") || line.contains("play-main-mac.sh:") {
+                if fraction < 0.25 { fraction = 0.25 }
+                stage = "Launching Wine runtime…"
+                detail = line.contains("lighting:") ? line : "Runtime ready, starting pre-flight"
+            } else if line.contains("Shader preparation log:") || line.contains("shader cache dir=") {
+                if fraction < 0.36 { fraction = 0.36 }
+                stage = "Preparing shaders…"
+                detail = "Scanning shader cache & Metal IR"
+            } else if line.contains("Shaders ") && line.contains(" left") {
+                // Parse e.g. "Shaders 42 left · 310 done"
+                let nums = line.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+                if nums.count >= 2 {
+                    let left = nums[0], done = nums[1]
+                    let total = max(left + done, 1)
+                    let shaderFrac = Double(done) / Double(total)
+                    fraction = max(fraction, 0.36 + shaderFrac * 0.24)
+                    stage = "Translating shaders (\(done)/\(total))…"
+                    detail = "\(left) remaining · \(done) compiled"
+                }
+            } else if line.contains("Shader pack scan skipped") || line.contains("Shader preparation complete") {
+                if fraction < 0.58 { fraction = 0.58 }
+                stage = "Shaders ready"
+                detail = "Shader cache matched — booting game executable"
+            } else if line.contains("mods: preloaded runtime shim") {
+                if fraction < 0.68 { fraction = 0.68 }
+                stage = "Loading ARM64EC mod shims…"
+                detail = "Preloading runtime protection shims"
+            } else if line.contains("mods: loaded") {
+                loadedMods += 1
+                if fraction < 0.76 { fraction = 0.76 }
+                stage = "Loading mods (\(loadedMods))…"
+                detail = "\(loadedMods) plugin\(loadedMods == 1 ? "" : "s") loaded cleanly"
+            } else if line.contains("WINMAC_GPU=metal:") || line.contains("winmac_metal: App Nap off") || line.contains("FidelityFX: Apple's MetalFX") {
+                if fraction < 0.88 { fraction = 0.88 }
+                stage = "Initializing Metal renderer…"
+                detail = loadedMods > 0 ? "Metal backend ready · \(loadedMods) mods active" : "Native Metal + MetalFX ready"
+            } else if line.contains("winmac_metal: residency requests") || line.contains("fps=") || line.contains("avg_fps=") {
+                fraction = 1.0
+                isLive = true
+                stage = "Game running"
+                if let fpsRange = line.range(of: "fps=") {
+                    let tail = line[fpsRange.upperBound...]
+                    let token = tail.prefix { $0.isNumber || $0 == "." }
+                    if let v = Double(token), v > 0, v < 500 {
+                        liveFps = v
+                    }
+                }
+                if let fps = liveFps {
+                    detail = String(format: "Live · %.1f fps · %d mods active", fps, loadedMods)
+                } else {
+                    detail = loadedMods > 0 ? "Live in Metal · \(loadedMods) mods active" : "Live in native Metal"
+                }
+            }
+        }
+    }
+}
+
 @MainActor
 final class Session: ObservableObject {
     private let defaults: UserDefaults
+    private let persistQueue = DispatchQueue(label: "winmac.settings.persist", qos: .utility)
     let profile: LaunchProfile
     @Published var settings: Settings {
-        didSet { defaults.set(try? JSONEncoder().encode(settings), forKey: profile.key) }
+        didSet {
+            let copy = settings
+            let key = profile.key
+            persistQueue.async { [weak self] in
+                guard let data = try? JSONEncoder().encode(copy) else { return }
+                Task { @MainActor [weak self] in
+                    self?.defaults.set(data, forKey: key)
+                }
+            }
+            if oldValue.modsDir != settings.modsDir || oldValue.modsEnabled != settings.modsEnabled {
+                refreshModsAsync()
+            }
+            if oldValue.wineArm64 != settings.wineArm64 {
+                refreshEnvironmentCacheAsync()
+            }
+        }
     }
     @Published var running = false
     @Published var settingUp = false
@@ -28,11 +159,26 @@ final class Session: ObservableObject {
     @Published var output = ""
     @Published var error: String?
     @Published var log: URL?
+    @Published var launchProgress = LaunchProgress()
+    @Published private(set) var modSnapshot = ModFolderSnapshot()
+    @Published private(set) var modPacks: [ModPackInfo] = []
+    @Published private(set) var scanningMods = false
+    @Published private(set) var cachedChecks: [(String, Bool)] = []
+    @Published private(set) var cachedArm64Installed = false
+    @Published private(set) var cachedArm64CrossArch = false
+    @Published private(set) var cachedArm64Outdated = false
+    @Published private(set) var cachedEngine: EngineInfo?
+    @Published private(set) var cachedFsrInstalled = false
+    @Published private(set) var cachedFsrReducedGrid = false
     @Published private(set) var sessionHistory: [SessionReport] = []
     private var recordedLog: URL?
     private var task: Process?
     private var temporary = false
     private var timer: Timer?
+    private var lastLogReadOffset: UInt64 = 0
+    private var isRefreshingLog = false
+    private var modRefreshGeneration = 0
+    private var tickCount = 0
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -46,8 +192,73 @@ final class Session: ObservableObject {
         // Bring the Wine prefixes' saves and controls into the saves folder before the Controls page reads them.
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
+        // Synchronous lightweight initial check once on boot so needsSetup is accurate on first frame.
+        cachedChecks = Self.computeChecks(root: root)
+        cachedArm64Installed = Settings.arm64Installed(root: root)
+        cachedArm64CrossArch = Settings.arm64CrossArchInstalled(root: root)
+        cachedArm64Outdated = Settings.arm64WineOutdated(root: root)
+        cachedEngine = EngineInfo.installed(root: root)
+        cachedFsrInstalled = Settings.fsrInstalled(root: root, arm64: settings.wineArm64 && cachedArm64Installed)
+        cachedFsrReducedGrid = Settings.fsrReducedGrid(root: root)
         readF10()
         loadSessionHistory()
+        refreshModsAsync()
+    }
+
+    private nonisolated static func computeChecks(root: URL) -> [(String, Bool)] {
+        let localFm = FileManager.default
+        let list = [
+            ("WinMac source folder", "setup.sh"),
+            ("Launch scripts", "tools/macos/repro-native.sh"),
+            ("CrossOver Wine", "target/wine-cx/bin/wine"),
+            ("Game Porting Toolkit components", "target/wine-cx/lib/external/D3DMetal.framework"),
+            ("Native Metal bridge", "target/metal/x86_64-windows/winmac_metal.dll")
+        ]
+        return list.map { ($0.0, localFm.fileExists(atPath: root.appendingPathComponent($0.1).path)) }
+    }
+
+    func refreshEnvironmentCacheAsync() {
+        let currentRoot = root
+        let wantArm64 = settings.wineArm64
+        Task.detached(priority: .utility) {
+            let chk = Session.computeChecks(root: currentRoot)
+            let aInst = Settings.arm64Installed(root: currentRoot)
+            let aCross = Settings.arm64CrossArchInstalled(root: currentRoot)
+            let aOut = Settings.arm64WineOutdated(root: currentRoot)
+            let eng = EngineInfo.installed(root: currentRoot)
+            let fsr = Settings.fsrInstalled(root: currentRoot, arm64: wantArm64 && aInst)
+            let fsrGrid = Settings.fsrReducedGrid(root: currentRoot)
+            await MainActor.run {
+                self.cachedChecks = chk
+                if self.cachedArm64Installed != aInst { self.cachedArm64Installed = aInst }
+                if self.cachedArm64CrossArch != aCross { self.cachedArm64CrossArch = aCross }
+                if self.cachedArm64Outdated != aOut { self.cachedArm64Outdated = aOut }
+                self.cachedEngine = eng
+                if self.cachedFsrInstalled != fsr { self.cachedFsrInstalled = fsr }
+                if self.cachedFsrReducedGrid != fsrGrid { self.cachedFsrReducedGrid = fsrGrid }
+            }
+        }
+    }
+
+    /// Scans the mods folder and named packs completely off the main thread so the UI never stutters.
+    func refreshModsAsync() {
+        let dirPath = settings.modsDir
+        let currentRoot = root
+        modRefreshGeneration &+= 1
+        let gen = modRefreshGeneration
+        scanningMods = true
+        Task.detached(priority: .utility) {
+            let snap = ModFolderSnapshot.scan(dirPath, winmacRoot: currentRoot)
+            let packs: [ModPackInfo] = dirPath.isEmpty
+                ? []
+                : ModPackManager.listPacks(in: URL(fileURLWithPath: dirPath))
+            await MainActor.run {
+                guard gen == self.modRefreshGeneration else { return }
+                if self.modSnapshot != snap { self.modSnapshot = snap }
+                if self.modPacks != packs { self.modPacks = packs }
+                self.scanningMods = false
+            }
+        }
     }
 
     var latestReport: SessionReport? { sessionHistory.last }
@@ -161,27 +372,18 @@ final class Session: ObservableObject {
         readF10()
     }
 
-    var checks: [(String, Bool)] {
-        let list = [
-            ("WinMac source folder", "setup.sh"),
-            ("Launch scripts", "tools/macos/repro-native.sh"),
-            ("CrossOver Wine", "target/wine-cx/bin/wine"),
-            ("Game Porting Toolkit components", "target/wine-cx/lib/external/D3DMetal.framework"),
-            ("Native Metal bridge", "target/metal/x86_64-windows/winmac_metal.dll")
-        ]
-        return list.map { ($0.0, fm.fileExists(atPath: root.appendingPathComponent($0.1).path)) }
-    }
+    var checks: [(String, Bool)] { cachedChecks }
 
-    var arm64Installed: Bool { Settings.arm64Installed(root: root) }
-    var arm64CrossArch: Bool { Settings.arm64CrossArchInstalled(root: root) }
-    var arm64Outdated: Bool { Settings.arm64WineOutdated(root: root) }
+    var arm64Installed: Bool { cachedArm64Installed }
+    var arm64CrossArch: Bool { cachedArm64CrossArch }
+    var arm64Outdated: Bool { cachedArm64Outdated }
 
     /// The engine under Rosetta, whichever Wine the settings name.
     var engineReady: Bool { !engineOutdated && !checks.contains { !$0.1 } }
     var needsSetup: Bool { settings.wineArm64 ? !arm64Installed : !engineReady }
 
     /// The ready-built engine, or nil for one built from source.
-    var engine: EngineInfo? { EngineInfo.installed(root: root) }
+    var engine: EngineInfo? { cachedEngine }
     /// A ready-built engine belongs to one version of WinMac: an update of the app brings its own.
     var engineOutdated: Bool {
         guard let engine, let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else { return false }
@@ -275,15 +477,78 @@ final class Session: ObservableObject {
         }
     }
 
-    func refresh() {
+    func refresh(forceSync: Bool = false) {
         forceResetIfDead()
-        guard let log, let file = try? FileHandle(forReadingFrom: log) else { return }
-        defer { try? file.close() }
-        guard let end = try? file.seekToEnd() else { return }
-        try? file.seek(toOffset: end > 12000 ? end - 12000 : 0)
-        if let data = try? file.read(upToCount: 12000) {
-            let tail = String(decoding: data, as: UTF8.self)
-            if output != tail { output = tail }
+        if running, let startedAt = launchProgress.startedAt {
+            let secs = max(0, Int(Date().timeIntervalSince(startedAt)))
+            if launchProgress.elapsedSeconds != secs {
+                launchProgress.elapsedSeconds = secs
+            }
+            // Gently advance indeterminate startup progress while waiting between milestones
+            if !launchProgress.isLive && !settingUp && launchProgress.fraction < 0.22 {
+                launchProgress.fraction = min(0.22, launchProgress.fraction + 0.008)
+            }
+        }
+        guard let logFile = log else { return }
+        if !forceSync && isRefreshingLog { return }
+        isRefreshingLog = true
+        let prevOffset = lastLogReadOffset
+        let isSetup = settingUp
+
+        if forceSync {
+            let result = Self.readLogSnapshot(file: logFile, fromOffset: prevOffset)
+            isRefreshingLog = false
+            applyLogSnapshot(result, isSetup: isSetup)
+            return
+        }
+
+        Task.detached(priority: .utility) {
+            let result = Session.readLogSnapshot(file: logFile, fromOffset: prevOffset)
+            await MainActor.run {
+                self.isRefreshingLog = false
+                self.applyLogSnapshot(result, isSetup: isSetup)
+            }
+        }
+    }
+
+    private nonisolated static func readLogSnapshot(file: URL, fromOffset: UInt64) -> (tail: String?, delta: String, newOffset: UInt64) {
+        guard let fh = try? FileHandle(forReadingFrom: file) else { return (nil, "", fromOffset) }
+        defer { try? fh.close() }
+        guard let end = try? fh.seekToEnd() else { return (nil, "", fromOffset) }
+        if end == fromOffset { return (nil, "", end) }
+
+        var delta = ""
+        if end > fromOffset {
+            let readStart = (end - fromOffset > 65536) ? (end - 65536) : fromOffset
+            try? fh.seek(toOffset: readStart)
+            if let chunk = try? fh.read(upToCount: Int(min(end - readStart, 65536))) {
+                delta = String(decoding: chunk, as: UTF8.self)
+            }
+        }
+
+        let tailStart: UInt64 = end > 12000 ? end - 12000 : 0
+        try? fh.seek(toOffset: tailStart)
+        let tailData = try? fh.read(upToCount: 12000)
+        let tail = tailData.map { String(decoding: $0, as: UTF8.self) }
+        return (tail, delta, end)
+    }
+
+    private func applyLogSnapshot(_ snap: (tail: String?, delta: String, newOffset: UInt64), isSetup: Bool) {
+        if snap.newOffset != lastLogReadOffset {
+            lastLogReadOffset = snap.newOffset
+        }
+        if !snap.delta.isEmpty {
+            var nextProgress = launchProgress
+            nextProgress.consume(newLines: snap.delta, setup: isSetup)
+            if nextProgress != launchProgress {
+                launchProgress = nextProgress
+                if !isSetup && running {
+                    status = nextProgress.isLive ? "Playing" : nextProgress.stage
+                }
+            }
+        }
+        if let tail = snap.tail, output != tail {
+            output = tail
         }
     }
 
@@ -297,6 +562,7 @@ final class Session: ObservableObject {
         guard running else { return }
         if let task, task.isRunning { return }
         timer?.invalidate()
+        timer = nil
         running = false
         let wasPlay = !settingUp && !benchmarking && !installingEngine
         let finishedLog = log
@@ -306,8 +572,14 @@ final class Session: ObservableObject {
         self.task = nil
         status = "Stopped"
         readF10()
+        refreshEnvironmentCacheAsync()
+        refreshModsAsync()
         if wasPlay { recordSessionReportIfEnabled(from: finishedLog) }
     }
+
+    /// For the Wine that plays. While the native one is chosen but not there, that is the engine's.
+    var fsrInstalled: Bool { cachedFsrInstalled }
+    var fsrReducedGrid: Bool { cachedFsrReducedGrid }
 
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {
         guard !running else { return }
@@ -320,10 +592,6 @@ final class Session: ObservableObject {
         guard !running else { return }
         run(Settings.setupProcess(root: root, dmg: dmg), setup: true)
     }
-
-    /// For the Wine that plays. While the native one is chosen but not there, that is the engine's.
-    var fsrInstalled: Bool { Settings.fsrInstalled(root: root, arm64: settings.wineArm64 && arm64Installed) }
-    var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root) }
 
     /// The optional FSR 4 upscaler, from the Setup page. Its log is kept in bench-logs like setup's.
     func installFSR() {
@@ -346,6 +614,8 @@ final class Session: ObservableObject {
             let file = dir.appendingPathComponent("winmac-\(UUID().uuidString).log")
             try Data().write(to: file, options: .withoutOverwriting)
             log = file
+            lastLogReadOffset = 0
+            tickCount = 0
             let writer = try FileHandle(forWritingTo: file)
             defer { try? writer.close() }
             p.standardOutput = writer
@@ -355,11 +625,14 @@ final class Session: ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.timer?.invalidate()
-                    self.refresh()
+                    self.timer = nil
+                    self.refresh(forceSync: true)
                     self.running = false
                     self.readF10()
                     self.task = nil
                     self.settingUp = false
+                    self.refreshEnvironmentCacheAsync()
+                    self.refreshModsAsync()
                     if self.benchmarking {
                         self.benchmarking = false
                         // The Benchmarks page shows the result, or why there is none.
@@ -384,9 +657,27 @@ final class Session: ObservableObject {
             output = ""
             running = true
             settingUp = setup
-            status = setup ? "Setting up" : "Running"
-            timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.refresh() }
+            launchProgress.resetForStart(setup: setup, benchmarking: benchmarking)
+            status = setup ? "Setting up" : launchProgress.stage
+            // Poll every 1s during startup for smooth Progress Bar; throttle log reads to every 3s once live.
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.running else { return }
+                    self.tickCount &+= 1
+                    if self.launchProgress.isLive {
+                        if let startedAt = self.launchProgress.startedAt {
+                            let secs = max(0, Int(Date().timeIntervalSince(startedAt)))
+                            if self.launchProgress.elapsedSeconds != secs {
+                                self.launchProgress.elapsedSeconds = secs
+                            }
+                        }
+                        if self.tickCount % 3 == 0 {
+                            self.refresh()
+                        }
+                    } else {
+                        self.refresh()
+                    }
+                }
             }
         } catch { self.error = error.localizedDescription }
     }

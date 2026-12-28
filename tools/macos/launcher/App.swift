@@ -15,6 +15,8 @@ struct WinMacApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     session.forceResetIfDead()
                     session.readF10()
+                    session.refreshEnvironmentCacheAsync()
+                    session.refreshModsAsync()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in session.cleanUp() }
         }
@@ -170,18 +172,24 @@ struct Launcher: View {
     }
 
     private var mac: some View {
-        let dotColor: Color = s.running ? steamBlue : s.needsSetup ? warning : steamGreenTop
-        let statusLabel = s.running ? "Running" : s.needsSetup ? "Setup Needed" : "Ready"
+        let dotColor: Color = s.running ? (s.launchProgress.isLive ? steamGreenTop : steamBlue) : s.needsSetup ? warning : steamGreenTop
+        let statusLabel = s.running ? (s.launchProgress.isLive ? "Live · \(s.launchProgress.elapsedText)" : "\(s.launchProgress.percentText) Launching") : s.needsSetup ? "Setup Needed" : "Ready"
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Circle().fill(dotColor).frame(width: 8, height: 8)
                     .shadow(color: dotColor.opacity(0.75), radius: 4)
-                Text(statusLabel).font(.caption.weight(.bold)).foregroundStyle(dotColor)
+                Text(statusLabel).font(.caption.weight(.bold)).foregroundStyle(dotColor).lineLimit(1)
                 Spacer()
                 Text("\(MacHardware.ramGB) GB").font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(mint)
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background(mint.opacity(0.14), in: Capsule())
+            }
+            if s.running {
+                ProgressView(value: min(max(s.launchProgress.fraction, 0.04), 1.0))
+                    .progressViewStyle(.linear)
+                    .tint(s.launchProgress.isLive ? steamGreenTop : mint)
+                    .padding(.vertical, 1)
             }
             Text(MacHardware.chipName.isEmpty ? "Apple Silicon Mac" : MacHardware.chipName)
                 .font(.callout.weight(.semibold)).foregroundStyle(.white).lineLimit(1)

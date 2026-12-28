@@ -202,10 +202,15 @@ struct ModItem: Identifiable, Equatable {
     let size: Int64
     let modified: Date
     let pe: ModPeInfo
+    var hasBackup: Bool = false
     var runStatus: ModRunStatus = .untested("Launch once to verify runtime status.")
     var extraWarning: String? = nil
 
     var id: String { url.path }
+
+    var canPatchForArm64: Bool {
+        pe.arch == .x86_64 && (!pe.arm64ecSafe || pe.importsWinHttp)
+    }
 
     var isKnownX64Hook: Bool {
         pe.arch == .x86_64 && !pe.arm64ecSafe && Self.knownX64HookMods.contains(displayName.lowercased())
@@ -271,11 +276,12 @@ struct ModFolderSnapshot: Equatable {
             let rv = try? url.resourceValues(forKeys: Set(keys))
             let isFile = rv?.isRegularFile ?? false
             let lower = url.lastPathComponent.lowercased()
-            if isFile, let parsed = parsePlugin(url: url, lower: lower,
+            if isFile, var parsed = parsePlugin(url: url, lower: lower,
                                                 size: Int64(rv?.fileSize ?? 0),
                                                 modified: rv?.contentModificationDate ?? .distantPast) {
+                parsed.hasBackup = ModPEPatcher.findExistingBackup(for: url, modsDir: folder) != nil
                 plugins.append(parsed)
-            } else {
+            } else if !lower.hasSuffix(".orig.bak") && lower != "packs" && lower != "backups" {
                 extras.append(url)
             }
         }
@@ -365,17 +371,22 @@ struct ModFolderSnapshot: Equatable {
                 }) {
                     lastLogName = newest.lastPathComponent
                     lastLogDate = try? newest.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                    if let text = try? String(contentsOf: newest, encoding: .utf8) {
-                        for line in text.components(separatedBy: .newlines) where line.contains("mods:") {
-                            let low = line.lowercased()
-                            for p in plugins {
-                                let fn = p.displayName.lowercased()
-                                guard low.contains(fn) else { continue }
-                                if low.contains("mods: loaded") { wmLoaded.insert(fn) }
-                                else if low.contains("mods: skipped") {
-                                    wmSkipped[fn] = (line.components(separatedBy: "reason=").last ?? line).trimmingCharacters(in: .whitespaces)
-                                } else if low.contains("mods: failed") {
-                                    wmFailed[fn] = line.trimmingCharacters(in: .whitespaces)
+                    // Mods load near startup: reading at most 512 KB avoids loading multi-MB logs into memory.
+                    if let fh = try? FileHandle(forReadingFrom: newest) {
+                        defer { try? fh.close() }
+                        if let headData = try? fh.read(upToCount: 512 * 1024) {
+                            let text = String(decoding: headData, as: UTF8.self)
+                            for line in text.components(separatedBy: .newlines) where line.contains("mods:") {
+                                let low = line.lowercased()
+                                for p in plugins {
+                                    let fn = p.displayName.lowercased()
+                                    guard low.contains(fn) else { continue }
+                                    if low.contains("mods: loaded") { wmLoaded.insert(fn) }
+                                    else if low.contains("mods: skipped") {
+                                        wmSkipped[fn] = (line.components(separatedBy: "reason=").last ?? line).trimmingCharacters(in: .whitespaces)
+                                    } else if low.contains("mods: failed") {
+                                        wmFailed[fn] = line.trimmingCharacters(in: .whitespaces)
+                                    }
                                 }
                             }
                         }
@@ -397,9 +408,9 @@ struct ModFolderSnapshot: Equatable {
                 continue
             }
             if p.pe.importsGuardShim && !hasGuardShim {
-                plugins[i].runStatus = .missingDep("Missing wm_arm64_guard.dll in mods/ — open WinMac Mod Patcher and click Install Shims.")
+                plugins[i].runStatus = .missingDep("Missing wm_arm64_guard.dll in mods/ — click Repair Shims above.")
             } else if p.pe.importsWinHttpShim && !hasWinHttpShim {
-                plugins[i].runStatus = .missingDep("Missing wm_winhttp_stub.dll in mods/ — open WinMac Mod Patcher and click Install Shims.")
+                plugins[i].runStatus = .missingDep("Missing wm_winhttp_stub.dll in mods/ — click Repair Shims above.")
             } else if (p.pe.importsViceHook || p.pe.exportsVisePlugin) && !hasViceHook {
                 plugins[i].runStatus = .missingDep("Requires ViceHook.dll enabled in mods/ to load.")
             } else if let err = wmFailed[fn] ?? vhFailed[fn] {
@@ -479,13 +490,24 @@ struct ModFolderSnapshot: Equatable {
 
 struct ModsPage: View {
     @ObservedObject var s: Session
-    @State private var snapshot = ModFolderSnapshot()
     @State private var filter = "all"
     @State private var search = ""
     @State private var note: String?
     @State private var isError = false
     @State private var dropping = false
     @State private var showExtras = false
+    @State private var busyAction: String?
+    @State private var pendingImport: ScannedModPackage?
+    @State private var pendingPackName = ""
+    @State private var pendingAutoPatch = true
+    @State private var packToRemove: ModPackInfo?
+
+    private var snapshot: ModFolderSnapshot { s.modSnapshot }
+    private var packs: [ModPackInfo] { s.modPacks }
+
+    private var patchablePlugins: [ModItem] {
+        snapshot.plugins.filter { $0.canPatchForArm64 }
+    }
 
     private var filteredPlugins: [ModItem] {
         snapshot.plugins.filter { item in
@@ -499,6 +521,15 @@ struct ModsPage: View {
         PageBody {
             headerCard
             runtimeCard
+            if let busyAction {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(busyAction).font(.callout).foregroundStyle(.primary)
+                    Spacer()
+                }
+                .padding(12)
+                .background(steamBlue.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+            }
             if let note {
                 HStack(spacing: 10) {
                     Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -521,6 +552,7 @@ struct ModsPage: View {
                         }
                     }
                 }
+                modPacksCard
                 pluginsCard
                 if !snapshot.extras.isEmpty {
                     extrasCard
@@ -532,12 +564,34 @@ struct ModsPage: View {
             ensureDefaultModsFolder()
             reload()
         }
-        .onChange(of: s.settings.modsDir) { reload() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reload() }
+        .sheet(isPresented: Binding(
+            get: { pendingImport != nil },
+            set: { if !$0 { pendingImport = nil } }
+        )) {
+            if let scan = pendingImport {
+                importModSheet(scan: scan)
+            }
+        }
+        .alert("Remove Mod Folder?", isPresented: Binding(
+            get: { packToRemove != nil },
+            set: { if !$0 { packToRemove = nil } }
+        )) {
+            Button("Cancel", role: .cancel) { packToRemove = nil }
+            Button("Remove", role: .destructive) {
+                if let pack = packToRemove {
+                    packToRemove = nil
+                    removePack(pack)
+                }
+            }
+        } message: {
+            if let pack = packToRemove {
+                Text("This removes “\(pack.name)” from mods/packs/ and deletes its \(pack.manifest.deployedPaths.count) deployed file(s) from mods/.")
+            }
+        }
     }
 
     private func reload() {
-        snapshot = ModFolderSnapshot.scan(s.settings.modsDir, winmacRoot: root)
+        s.refreshModsAsync()
     }
 
     private func notify(_ text: String, error: Bool = false) {
@@ -549,15 +603,6 @@ struct ModsPage: View {
         let candidate = root.appendingPathComponent("mods")
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir) && isDir.boolValue ? candidate : nil
-    }
-
-    private var modPatcherAppURL: URL? {
-        let candidates = [
-            root.appendingPathComponent("WinMacModPatcher.app"),
-            root.deletingLastPathComponent().appendingPathComponent("WinMacModPatcher.app"),
-            URL(fileURLWithPath: "/Volumes/PortableSSD/WinMacModPatcher/WinMacModPatcher.app"),
-        ]
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// Creates `<WinMac>/mods` automatically if missing and links it when no mods folder is set yet.
@@ -720,34 +765,44 @@ struct ModsPage: View {
                 .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
 
                 FlowLayout(spacing: 8, lineSpacing: 8) {
-                    Button(s.settings.modsDir.isEmpty ? "Choose Folder…" : "Change Folder…") {
-                        s.choose("mods")
-                        reload()
-                    }.buttonStyle(QuickChip(active: true)).disabled(s.running)
                     if !s.settings.modsDir.isEmpty {
+                        Button { pickAndImportMod() } label: {
+                            Label("Import Mod Folder…", systemImage: "folder.badge.plus")
+                        }.buttonStyle(QuickChip(active: true)).disabled(s.running || busyAction != nil)
+
+                        if !patchablePlugins.isEmpty {
+                            Button { patchAllForArm64() } label: {
+                                Label("Patch All ARM64EC (\(patchablePlugins.count))", systemImage: "wand.and.stars")
+                            }.buttonStyle(QuickChip(active: true)).disabled(s.running || busyAction != nil)
+                        }
+
+                        Button { organizeLooseMods() } label: {
+                            Label("Organize Folders", systemImage: "folder.fill.badge.gearshape")
+                        }.buttonStyle(QuickChip()).disabled(s.running || busyAction != nil)
+
+                        Button { repairShims() } label: {
+                            Label("Repair Shims", systemImage: "shield.checkered")
+                        }.buttonStyle(QuickChip()).disabled(s.running || busyAction != nil)
+
                         Button {
                             NSWorkspace.shared.open(URL(fileURLWithPath: s.settings.modsDir))
                         } label: {
-                            Label("Open mods/ in Finder", systemImage: "arrow.up.forward.square")
+                            Label("Open mods/", systemImage: "arrow.up.forward.square")
                         }.buttonStyle(QuickChip())
-                        if let patcher = modPatcherAppURL {
-                            Button {
-                                NSWorkspace.shared.open(patcher)
-                            } label: {
-                                Label("Open ARM64 Mod Patcher", systemImage: "wand.and.stars")
-                            }.buttonStyle(QuickChip())
-                        }
-                        Button { reload() } label: {
-                            Label("Refresh", systemImage: "arrow.clockwise")
-                        }.buttonStyle(QuickChip())
-                        Button {
-                            s.settings.modsDir = ""
-                            s.settings.modsEnabled = false
+
+                        Button("Change Folder…") {
+                            s.choose("mods")
                             reload()
-                        } label: {
-                            Label("Clear", systemImage: "xmark.circle")
                         }.buttonStyle(QuickChip()).disabled(s.running)
+
+                        Button { reload() } label: {
+                            Label(s.scanningMods ? "Scanning…" : "Refresh", systemImage: "arrow.clockwise")
+                        }.buttonStyle(QuickChip()).disabled(s.scanningMods)
                     } else {
+                        Button("Choose Folder…") {
+                            s.choose("mods")
+                            reload()
+                        }.buttonStyle(QuickChip(active: true)).disabled(s.running)
                         Button {
                             ensureDefaultModsFolder()
                             reload()
@@ -796,6 +851,128 @@ struct ModsPage: View {
         .dropDestination(for: URL.self) { urls, _ in
             handleDrop(urls)
         } isTargeted: { dropping = $0 }
+    }
+
+    // MARK: Organized Named Mod Folders (`mods/packs/<ModName>/`)
+
+    private var modPacksCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Heading("Mod Folders (mods/packs/)")
+                if !packs.isEmpty {
+                    Tag("\(packs.count) folder\(packs.count == 1 ? "" : "s")", color: mint)
+                }
+                Spacer()
+                if !packs.isEmpty {
+                    Button {
+                        let pDir = ModPackManager.packsDirectory(in: URL(fileURLWithPath: s.settings.modsDir))
+                        try? FileManager.default.createDirectory(at: pDir, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(pDir)
+                    } label: {
+                        Label("Open packs/", systemImage: "folder")
+                    }.buttonStyle(QuickChip())
+                }
+            }
+
+            if packs.isEmpty {
+                Panel(spacing: 10) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "folder.fill.badge.plus").font(.title3).foregroundStyle(mint)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Keep each mod cleanly separated in its own named folder").fontWeight(.semibold)
+                            Text(snapshot.plugins.isEmpty
+                                 ? "Click “Import Mod Folder…” or drag & drop any downloaded mod folder here. WinMac will create mods/packs/<ModName>/, deploy runtime files, and patch binaries for ARM64EC."
+                                 : "You have \(snapshot.plugins.count) loose plugin(s) in mods/. Click “Organize Existing Mods” to neatly group them into named folders under mods/packs/ and move backups into backups/.")
+                                .font(.callout).foregroundStyle(.secondary).wraps()
+                        }
+                        Spacer()
+                        if !snapshot.plugins.isEmpty {
+                            Button("Organize Existing Mods") { organizeLooseMods() }
+                                .buttonStyle(QuickChip(active: true))
+                                .disabled(s.running || busyAction != nil)
+                        }
+                    }
+                }
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(packs) { pack in
+                        if pack.id != packs.first?.id { Divider().padding(.leading, 16) }
+                        modPackRow(pack)
+                    }
+                }
+                .card()
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+        }
+    }
+
+    private func modPackRow(_ pack: ModPackInfo) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill((pack.manifest.enabled ? mint : .secondary).opacity(0.15))
+                    .frame(width: 34, height: 34)
+                Image(systemName: "folder.fill")
+                    .foregroundStyle(pack.manifest.enabled ? mint : .secondary)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 7) {
+                    Text(pack.name).fontWeight(.semibold)
+                    if pack.binaryCount > 0 {
+                        Tag("\(pack.binaryCount) plugin\(pack.binaryCount == 1 ? "" : "s")", color: .secondary)
+                    }
+                    if pack.scriptCount > 0 {
+                        Tag("\(pack.scriptCount) script\(pack.scriptCount == 1 ? "" : "s")", color: .secondary)
+                    }
+                    if pack.needsPatchCount > 0 {
+                        Tag("\(pack.needsPatchCount) needs patch", color: warning)
+                    } else if pack.binaryCount > 0 {
+                        Tag("ARM64EC Ready", color: mint)
+                    }
+                    if !pack.manifest.enabled {
+                        Tag("Off", color: warning)
+                    }
+                }
+                Text("mods/packs/\(pack.name)/ · \(pack.manifest.deployedPaths.count) managed file\(pack.manifest.deployedPaths.count == 1 ? "" : "s")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+            if pack.needsPatchCount > 0 {
+                Button { patchPack(pack) } label: {
+                    Label("Patch", systemImage: "wand.and.stars")
+                }
+                .buttonStyle(QuickChip(active: true))
+                .disabled(s.running || busyAction != nil)
+            }
+            Button {
+                NSWorkspace.shared.open(pack.folderURL)
+            } label: {
+                Image(systemName: "folder")
+            }
+            .buttonStyle(.borderless)
+            .help("Open mods/packs/\(pack.name) in Finder")
+
+            Button {
+                packToRemove = pack
+            } label: {
+                Image(systemName: "trash").foregroundStyle(warning)
+            }
+            .buttonStyle(.borderless)
+            .disabled(s.running || busyAction != nil)
+            .help("Remove mod pack and its deployed files")
+
+            Toggle(pack.name, isOn: Binding(
+                get: { pack.manifest.enabled },
+                set: { next in togglePack(pack, enabled: next) }
+            ))
+            .toggleStyle(.switch).labelsHidden()
+            .disabled(s.running || busyAction != nil)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .opacity(pack.manifest.enabled ? 1 : 0.72)
     }
 
     private var pluginsCard: some View {
@@ -917,6 +1094,19 @@ struct ModsPage: View {
                     .font(.caption2).foregroundStyle(.secondary)
             }
             Spacer()
+            if item.canPatchForArm64 {
+                Button { patchSingle(item) } label: {
+                    Label("Patch ARM64EC", systemImage: "wand.and.stars")
+                }
+                .buttonStyle(QuickChip(active: true))
+                .disabled(s.running || busyAction != nil)
+                .help("Patch this x86_64 binary in-place for Native ARM64EC (saves .orig.bak backup)")
+            } else if item.hasBackup {
+                Button("Restore") { restoreSingle(item) }
+                    .buttonStyle(QuickChip())
+                    .disabled(s.running || busyAction != nil)
+                    .help("Restore the original unpatched binary from backup")
+            }
             Button {
                 NSWorkspace.shared.activateFileViewerSelecting([item.url])
             } label: {
@@ -993,9 +1183,9 @@ struct ModsPage: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("2. Native ARM64 vs Rosetta 2 compatibility").font(.subheadline.weight(.semibold))
-                Text("• **ARM64EC Safe (green badge):** Data-patch mods, Lua/JS scripts, and patched builds (using **WinMacModPatcher.app** or ARM64EC-safe builds) run directly under **Native ARM64** with zero crashes.")
+                Text("• **Built-in ARM64EC Mod Patcher:** Click **Patch ARM64EC** on any x86_64 plugin (or **Patch All ARM64EC** above) directly inside WinMac.app. It rewrites unsafe `VirtualProtect` / `winhttp.dll` calls to bundled runtime shims and saves an automatic `.orig.bak` backup inside **mods/packs/<ModName>/backups/**.")
                     .font(.callout).foregroundStyle(.secondary).wraps()
-                Text("• **x86_64 hook & winhttp.dll plugins:** Unpatched plugins that inline-hook Wine DLLs (`0xc000001d`) or call `winhttp.dll` are safely skipped under Native ARM64. Either patch them with **WinMacModPatcher.app** (keeps backup `.orig.bak`) or switch **Wine Runtime → Rosetta 2 (Safe)** above.")
+                Text("• **ARM64EC Safe (green badge):** Data-patch mods, Lua/Luau/JS scripts, and patched binaries run directly under **Native ARM64** with zero `0xc000001d` crashes.")
                     .font(.callout).foregroundStyle(.secondary).wraps()
                 Text("• **Overlays on Metal:** Mods using WinMac's native Metal overlay API (`winmac_overlay_*`, such as ViceMenu) render directly over Metal 3 and Metal 4. Standalone D3D12/DXGI ImGui overlays require `WINMAC_GPU=d3d12`.")
                     .font(.callout).foregroundStyle(.secondary).wraps()
@@ -1015,7 +1205,322 @@ struct ModsPage: View {
         }
     }
 
+    // MARK: Import Mod Sheet
+
+    private func importModSheet(scan: ScannedModPackage) -> some View {
+        let binaries = scan.items.filter { $0.kind == .binaryPlugin }
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Image(systemName: "folder.badge.plus").font(.title2).foregroundStyle(mint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Import Mod into Named Folder").font(.title3.bold())
+                    Text("Source: \(scan.sourceURL.lastPathComponent)").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Mod Folder Name (saved under mods/packs/<Name>/)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                TextField("e.g. RTZ-PolyZones", text: $pendingPackName)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            if !binaries.isEmpty {
+                Toggle("Auto-patch x86_64 binaries for Native ARM64EC during import", isOn: $pendingAutoPatch)
+                    .toggleStyle(.switch)
+            }
+
+            if !scan.notes.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(scan.notes, id: \.self) { line in
+                        Text("• \(line)").font(.caption).foregroundStyle(mint).wraps()
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(mint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if scan.items.isEmpty {
+                Text("No usable .dll, .asi, .luau, .lua, .js, or .ini files were found in this folder.")
+                    .font(.callout).foregroundStyle(warning).padding(.vertical, 12)
+            } else {
+                Text("Detected \(scan.items.count) usable file(s)" + (scan.skippedDirs.isEmpty ? "" : " · Skipped non-runtime folders: \(scan.skippedDirs.joined(separator: ", "))"))
+                    .font(.caption).foregroundStyle(.secondary)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(scan.items) { item in
+                            HStack(spacing: 8) {
+                                Tag(item.kind.rawValue, color: item.kind == .binaryPlugin ? mint : .secondary)
+                                Text(item.relativeSourcePath).font(.callout).lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Text("→ mods/\(item.destRelativePath)")
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+                .frame(maxHeight: 210)
+                .padding(10)
+                .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { pendingImport = nil }
+                Button("Install Mod Folder") {
+                    let chosenName = pendingPackName
+                    let autoPatch = pendingAutoPatch
+                    pendingImport = nil
+                    installScannedPackage(scan, name: chosenName, autoPatch: autoPatch)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(mint)
+                .disabled(scan.items.isEmpty || pendingPackName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+    }
+
     // MARK: Actions
+
+    private func pickAndImportMod() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Scan Mod"
+        panel.message = "Choose a downloaded mod folder (or a single .dll / .asi file) to install into its own named folder."
+        guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
+        startImportScan(url)
+    }
+
+    private func startImportScan(_ url: URL) {
+        busyAction = "Scanning \(url.lastPathComponent)…"
+        let defaultAutoPatch = usingArm64Runtime
+        Task.detached(priority: .userInitiated) {
+            let scan = ModPackManager.scanPackage(at: url)
+            await MainActor.run {
+                self.busyAction = nil
+                self.pendingPackName = scan.suggestedName
+                self.pendingAutoPatch = defaultAutoPatch
+                self.pendingImport = scan
+            }
+        }
+    }
+
+    private func installScannedPackage(_ scan: ScannedModPackage, name: String, autoPatch: Bool) {
+        let modsDir = URL(fileURLWithPath: s.settings.modsDir)
+        let shimsDir = ModPEPatcher.bundledShimsDirectory(winmacRoot: root)
+        busyAction = "Installing \(name)…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let res = try ModPackManager.installPackage(
+                    scan, as: name, into: modsDir, autoPatch: autoPatch, shimsDir: shimsDir
+                )
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.s.settings.modsEnabled = true
+                    self.reload()
+                    let patchNote = res.patched > 0 ? " and patched \(res.patched) binary(ies) for ARM64EC" : ""
+                    self.notify("Installed “\(res.pack.name)” into mods/packs/\(res.pack.name)/\(patchNote).")
+                }
+            } catch {
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.notify(error.localizedDescription, error: true)
+                }
+            }
+        }
+    }
+
+    private func organizeLooseMods() {
+        let modsDir = URL(fileURLWithPath: s.settings.modsDir)
+        busyAction = "Organizing mods into named folders…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let count = try ModPackManager.organizeExistingLooseMods(in: modsDir)
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.reload()
+                    if count > 0 {
+                        self.notify("Organized mods into \(count) named folder(s) under mods/packs/ and tidied backups/.")
+                    } else {
+                        self.notify("All mods are already organized into named folders.")
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.notify(error.localizedDescription, error: true)
+                }
+            }
+        }
+    }
+
+    private func repairShims() {
+        guard let shimsDir = ModPEPatcher.bundledShimsDirectory(winmacRoot: root) else {
+            notify("Bundled ARM64EC shims not found inside WinMac.app. Rebuild with Build Launcher.command.", error: true)
+            return
+        }
+        let modsDir = URL(fileURLWithPath: s.settings.modsDir)
+        busyAction = "Deploying ARM64EC runtime shims…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let copied = try ModPEPatcher.deployMissingShims(to: modsDir, shimsDir: shimsDir)
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.reload()
+                    self.notify("Installed runtime shims: \(copied.joined(separator: ", ")).")
+                }
+            } catch {
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.notify(error.localizedDescription, error: true)
+                }
+            }
+        }
+    }
+
+    private func patchSingle(_ item: ModItem) {
+        guard let shimsDir = ModPEPatcher.bundledShimsDirectory(winmacRoot: root) else {
+            notify("Bundled ARM64EC shims not found inside WinMac.app. Rebuild with Build Launcher.command.", error: true)
+            return
+        }
+        let target = item.url
+        let packFolder = packs.first { p in
+            p.manifest.deployedPaths.contains { $0.caseInsensitiveCompare(item.displayName) == .orderedSame }
+        }?.folderURL
+        busyAction = "Patching \(item.displayName) for ARM64EC…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let res = try ModPEPatcher.patch(fileURL: target, shimsDir: shimsDir, packFolder: packFolder)
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.reload()
+                    var parts: [String] = []
+                    if !res.redirectedFunctions.isEmpty { parts.append("guarded \(res.redirectedFunctions.joined(separator: ", "))") }
+                    if res.redirectedWinHttp { parts.append("redirected winhttp.dll") }
+                    if res.exportedSafeMarker { parts.append("added ARM64EC marker") }
+                    let detail = parts.isEmpty ? "ready for ARM64EC" : parts.joined(separator: "; ")
+                    self.notify("Patched \(item.displayName): \(detail). Backup saved.")
+                }
+            } catch {
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.notify("Failed to patch \(item.displayName): \(error.localizedDescription)", error: true)
+                }
+            }
+        }
+    }
+
+    private func restoreSingle(_ item: ModItem) {
+        let target = item.url
+        let modsDir = URL(fileURLWithPath: s.settings.modsDir)
+        busyAction = "Restoring \(item.displayName)…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                try ModPEPatcher.restore(fileURL: target, modsDir: modsDir)
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.reload()
+                    self.notify("Restored original unpatched \(item.displayName) from backup.")
+                }
+            } catch {
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.notify(error.localizedDescription, error: true)
+                }
+            }
+        }
+    }
+
+    private func patchAllForArm64() {
+        guard let shimsDir = ModPEPatcher.bundledShimsDirectory(winmacRoot: root) else {
+            notify("Bundled ARM64EC shims not found inside WinMac.app. Rebuild with Build Launcher.command.", error: true)
+            return
+        }
+        let targets = patchablePlugins
+        let currentPacks = packs
+        guard !targets.isEmpty else { return }
+        busyAction = "Patching \(targets.count) plugin(s) for ARM64EC…"
+        Task.detached(priority: .userInitiated) {
+            var ok = 0
+            var failures: [String] = []
+            for item in targets {
+                let packFolder = currentPacks.first { p in
+                    p.manifest.deployedPaths.contains { $0.caseInsensitiveCompare(item.displayName) == .orderedSame }
+                }?.folderURL
+                do {
+                    _ = try ModPEPatcher.patch(fileURL: item.url, shimsDir: shimsDir, packFolder: packFolder)
+                    ok += 1
+                } catch {
+                    failures.append("\(item.displayName): \(error.localizedDescription)")
+                }
+            }
+            let patchedCount = ok
+            let failedList = failures
+            await MainActor.run {
+                self.busyAction = nil
+                self.reload()
+                if failedList.isEmpty {
+                    self.notify("Patched \(patchedCount) plugin(s) for Native ARM64EC (backups saved).")
+                } else {
+                    self.notify("Patched \(patchedCount), failed \(failedList.count): \(failedList.first ?? "")", error: true)
+                }
+            }
+        }
+    }
+
+    private func patchPack(_ pack: ModPackInfo) {
+        guard let shimsDir = ModPEPatcher.bundledShimsDirectory(winmacRoot: root) else {
+            notify("Bundled ARM64EC shims not found inside WinMac.app.", error: true)
+            return
+        }
+        let modsDir = URL(fileURLWithPath: s.settings.modsDir)
+        busyAction = "Patching \(pack.name)…"
+        Task.detached(priority: .userInitiated) {
+            do {
+                let count = try ModPackManager.patchPack(pack, in: modsDir, shimsDir: shimsDir)
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.reload()
+                    self.notify("Patched \(count) binary(ies) in “\(pack.name)” for ARM64EC.")
+                }
+            } catch {
+                await MainActor.run {
+                    self.busyAction = nil
+                    self.notify(error.localizedDescription, error: true)
+                }
+            }
+        }
+    }
+
+    private func togglePack(_ pack: ModPackInfo, enabled: Bool) {
+        let modsDir = URL(fileURLWithPath: s.settings.modsDir)
+        do {
+            try ModPackManager.togglePack(pack, enabled: enabled, in: modsDir)
+            reload()
+            notify(enabled ? "Enabled mod folder “\(pack.name)”." : "Disabled mod folder “\(pack.name)”.")
+        } catch {
+            notify(error.localizedDescription, error: true)
+        }
+    }
+
+    private func removePack(_ pack: ModPackInfo) {
+        let modsDir = URL(fileURLWithPath: s.settings.modsDir)
+        do {
+            try ModPackManager.removePack(pack, in: modsDir)
+            reload()
+            notify("Removed mod folder “\(pack.name)” and its deployed files.")
+        } catch {
+            notify(error.localizedDescription, error: true)
+        }
+    }
 
     private func setAll(enabled: Bool) {
         var changed = 0
@@ -1038,24 +1543,25 @@ struct ModsPage: View {
 
     private func handleDrop(_ urls: [URL]) -> Bool {
         guard !s.running, let first = urls.first else { return false }
-        var isDir: ObjCBool = false
-        if urls.count == 1, FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir), isDir.boolValue {
-            s.settings.modsDir = first.resolvingSymlinksInPath().path
-            s.settings.modsEnabled = true
-            reload()
-            notify("Linked mods folder: \(first.lastPathComponent)")
-            return true
+        if s.settings.modsDir.isEmpty {
+            ensureDefaultModsFolder()
         }
         guard !s.settings.modsDir.isEmpty else {
-            notify("Choose or drop a mods folder first before dropping plugin files.", error: true)
+            notify("Choose or create a mods folder first before dropping mods.", error: true)
             return false
+        }
+        if urls.count == 1 {
+            startImportScan(first.resolvingSymlinksInPath())
+            return true
         }
         let destDir = URL(fileURLWithPath: s.settings.modsDir)
         var copied = 0
         for url in urls {
             let ext = url.pathExtension.lowercased()
-            guard ["dll", "asi", "ini", "cfg", "json", "txt"].contains(ext) else { continue }
-            let dest = destDir.appendingPathComponent(url.lastPathComponent)
+            guard ["dll", "asi", "luau", "lua", "js", "ini", "cfg", "json", "txt"].contains(ext) else { continue }
+            let targetDir = ["luau", "lua", "js"].contains(ext) ? destDir.appendingPathComponent("scripts") : destDir
+            try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            let dest = targetDir.appendingPathComponent(url.lastPathComponent)
             do {
                 if FileManager.default.fileExists(atPath: dest.path) {
                     try FileManager.default.removeItem(at: dest)

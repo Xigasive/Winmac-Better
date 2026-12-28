@@ -27,6 +27,7 @@ struct PlayPage: View {
                 Button("Play without HDR") { answerHDR(false, thenPlay: true) }
                 Button("Cancel", role: .cancel) {}
             } message: { Text(HDRAdvice.text + "\n\n" + HDRAdvice.later) }
+            if s.running { launchProgressCard }
             statusStrip
             sessionCompareCard
             if wantsHDR { hdrCard }
@@ -210,14 +211,95 @@ struct PlayPage: View {
         .overlay(shape.strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
     }
 
+    private var launchProgressCard: some View {
+        let lp = s.launchProgress
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill((lp.isLive ? steamGreenTop : steamBlue).opacity(0.18))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: lp.isLive ? "checkmark.circle.fill" : "bolt.horizontal.circle.fill")
+                        .font(.callout.weight(.bold))
+                        .foregroundStyle(lp.isLive ? steamGreenTop : mint)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(lp.stage).font(.headline).foregroundStyle(.white)
+                        Tag(lp.isLive ? "LIVE" : lp.percentText, color: lp.isLive ? steamGreenTop : mint)
+                    }
+                    Text(lp.detail.isEmpty ? "Running in background…" : lp.detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 8)
+                Text(lp.elapsedText)
+                    .font(.system(.callout, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(mint)
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(Color.black.opacity(0.28), in: Capsule())
+                Button { open(.log) } label: {
+                    Label("Live Log", systemImage: "terminal.fill")
+                }.buttonStyle(QuickChip())
+            }
+
+            // Smooth animated progress bar
+            GeometryReader { geo in
+                let clamped = min(max(lp.fraction, 0.04), 1.0)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.10))
+                    Capsule()
+                        .fill(LinearGradient(
+                            colors: lp.isLive ? [steamGreenTop, mint] : [steamBlue, mint],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ))
+                        .frame(width: max(12, geo.size.width * clamped))
+                        .animation(.easeInOut(duration: 0.35), value: clamped)
+                }
+            }
+            .frame(height: 8)
+
+            // Milestone pills
+            HStack(spacing: 12) {
+                launchStepPill("Wine", done: lp.fraction >= 0.25)
+                launchStepPill("Shaders", done: lp.fraction >= 0.58)
+                launchStepPill("Mods", done: lp.fraction >= 0.72)
+                launchStepPill("Metal", done: lp.fraction >= 0.88)
+                launchStepPill("In Game", done: lp.isLive)
+                Spacer()
+            }
+        }
+        .padding(16)
+        .background(steamSurface.opacity(0.88), in: shape)
+        .overlay(shape.strokeBorder((lp.isLive ? steamGreenTop : mint).opacity(0.32), lineWidth: 1))
+    }
+
+    private func launchStepPill(_ label: String, done: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                .font(.caption2)
+                .foregroundStyle(done ? steamGreenTop : .secondary.opacity(0.6))
+            Text(label)
+                .font(.caption2.weight(done ? .semibold : .regular))
+                .foregroundStyle(done ? .white : .secondary)
+        }
+    }
+
     private var statusStrip: some View {
         let runtimeName = s.settings.arm64Translator != nil ? "ARM64EC" : "Rosetta"
         let outSize = (s.settings.chosen("WINMAC_OUTPUT") ?? "1920x1080").replacingOccurrences(of: "x", with: "×")
         let cacheActive = !s.settings.dstorageStoreDir.isEmpty
         let cacheMode = s.settings.chosen("WINMAC_DSTORAGE_STORE") ?? "off"
         let cacheDetail = cacheActive ? "Custom SSD · \(cacheMode)" : "Default · \(cacheMode)"
-        let modSnap = ModFolderSnapshot.scan(s.settings.modsDir)
-        let modsDetail = s.settings.modsEnabled ? (modSnap.exists ? "\(modSnap.activeCount) active" : "Folder missing") : "Off"
+        let modSnap = s.modSnapshot
+        let modsDetail = s.settings.modsEnabled
+            ? (modSnap.exists ? "\(modSnap.activeCount) active" + (s.modPacks.isEmpty ? "" : " · \(s.modPacks.count) folders") : "Folder missing")
+            : "Off"
 
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 14) {
             statusTile(icon: "cpu.fill", title: "Runtime & Output",
@@ -272,7 +354,7 @@ struct PlayPage: View {
                     Tag("Fast SSD Cache", color: steamGreenTop)
                 }
                 if s.settings.modsEnabled {
-                    let count = ModFolderSnapshot.scan(s.settings.modsDir).activeCount
+                    let count = s.modSnapshot.activeCount
                     Tag(count > 0 ? "Mods: \(count)" : "Mods On", color: .white)
                 }
             }
