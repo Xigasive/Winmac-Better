@@ -321,10 +321,10 @@ fn ours_status(target: Target) -> String {
         },
         Target::MotionBlur(_) => "Applied to the title's frame settings.".to_owned(),
         Target::ModKeyBlock => match crate::modules::gameinput::f10_mod_key_block() {
-            1 => "Hotkeys: F4, F5, Insert, ~, Arrows and Numpad are blocked from the game.".to_owned(),
-            2 => "Menu: mod hotkeys, Arrows, Numpad, Enter, Backspace, clicks and pad nav are blocked.".to_owned(),
-            3 => "All: game keyboard, mouse and pad input paused for mods (press F10 to turn off).".to_owned(),
-            _ => "Off: normal gameplay input (native mod bridge still works).".to_owned(),
+            0 => "Auto: pauses game input ONLY while a mod menu is open (normal gameplay when closed).".to_owned(),
+            1 => "Off: auto-blocking disabled (only native mod bridge calls block input).".to_owned(),
+            2 => "Hotkeys: F4, F5, Insert, ~, Arrows and Numpad are always blocked from the game.".to_owned(),
+            _ => "All: game keyboard, mouse and pad input paused for mods (press F10 to turn off).".to_owned(),
         },
         Target::Hdr(winmac_gpu::hdr::Tune::Output) => {
             use winmac_gpu::hdr::Standing;

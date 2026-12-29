@@ -20,6 +20,11 @@ struct LaunchProgress: Equatable {
     var elapsedSeconds: Int = 0
     var loadedMods: Int = 0
     var liveFps: Double?
+    var liveGpuMs: Double?
+    var thermalLevel: String?
+    var pid: Int32?
+    var activeTaskName: String = ""
+    var recentLines: [String] = []
 
     var elapsedText: String {
         let m = elapsedSeconds / 60
@@ -31,7 +36,7 @@ struct LaunchProgress: Equatable {
         "\(Int((min(max(fraction, 0), 1) * 100).rounded()))%"
     }
 
-    mutating func resetForStart(setup: Bool, benchmarking: Bool) {
+    mutating func resetForStart(setup: Bool, benchmarking: Bool, taskName: String = "", pid: Int32? = nil) {
         fraction = setup ? 0.08 : 0.06
         stage = setup ? "Starting setup…" : (benchmarking ? "Starting benchmark…" : "Starting WinMac & Wine…")
         detail = setup ? "Checking tools and environment" : "Preparing Wine prefix and launch switches"
@@ -40,13 +45,55 @@ struct LaunchProgress: Equatable {
         elapsedSeconds = 0
         loadedMods = 0
         liveFps = nil
+        liveGpuMs = nil
+        thermalLevel = nil
+        self.pid = pid
+        activeTaskName = taskName.isEmpty ? (setup ? "setup.sh" : benchmarking ? "benchmark.py" : "repro-native.sh") : taskName
+        recentLines = []
+    }
+
+    private static func stripANSI(_ s: String) -> String {
+        guard s.contains("\u{1B}") else { return s }
+        var out = ""
+        out.reserveCapacity(s.count)
+        var i = s.startIndex
+        while i < s.endIndex {
+            if s[i] == "\u{1B}" {
+                let next = s.index(after: i)
+                if next < s.endIndex && s[next] == "[" {
+                    i = s.index(after: next)
+                    while i < s.endIndex && s[i] != "m" { i = s.index(after: i) }
+                    if i < s.endIndex { i = s.index(after: i) }
+                    continue
+                }
+            }
+            out.append(s[i])
+            i = s.index(after: i)
+        }
+        return out
+    }
+
+    private mutating func recordLine(_ clean: String) {
+        guard !clean.isEmpty,
+              !clean.hasPrefix("warning:"),
+              !clean.hasPrefix("|"),
+              !clean.hasPrefix("= note:"),
+              !clean.hasPrefix("= help:") else { return }
+        let clipped = String(clean.prefix(140))
+        if recentLines.last != clipped {
+            recentLines.append(clipped)
+            if recentLines.count > 6 {
+                recentLines.removeFirst(recentLines.count - 6)
+            }
+        }
     }
 
     mutating func consume(newLines: String, setup: Bool) {
         let lines = newLines.components(separatedBy: .newlines)
         for raw in lines {
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let line = Self.stripANSI(raw).trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
+            recordLine(line)
 
             if setup {
                 if line.contains("Installing") || line.contains("Downloading") {
@@ -65,6 +112,13 @@ struct LaunchProgress: Equatable {
                 continue
             }
 
+            if line.contains("thermal pressure level ") {
+                if line.contains("level 0") { thermalLevel = "Cool" }
+                else if line.contains("level 1") { thermalLevel = "Warm" }
+                else if line.contains("level 2") { thermalLevel = "Hot (Throttling)" }
+                else if line.contains("level 3") { thermalLevel = "Critical" }
+            }
+
             if line.contains("Compiling ") && !isLive {
                 if fraction < 0.18 { fraction = 0.18 }
                 stage = "Building WinMac binary…"
@@ -77,6 +131,14 @@ struct LaunchProgress: Equatable {
                 if fraction < 0.36 { fraction = 0.36 }
                 stage = "Preparing shaders…"
                 detail = "Scanning shader cache & Metal IR"
+            } else if line.contains(" of ") && line.contains(" containers (") {
+                // Pre-pipeline progress: e.g. "shaders.rpf: 12000 of 26503 containers (45%)"
+                if let lp = line.range(of: "("), let rp = line.range(of: "%)", range: lp.upperBound..<line.endIndex),
+                   let pct = Double(line[lp.upperBound..<rp.lowerBound]) {
+                    fraction = max(fraction, 0.36 + (pct / 100.0) * 0.22)
+                    stage = "Pre-building shaders (\(Int(pct))%)…"
+                    detail = String(line.prefix(96))
+                }
             } else if line.contains("Shaders ") && line.contains(" left") {
                 // Parse e.g. "Shaders 42 left · 310 done"
                 let nums = line.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
@@ -116,8 +178,17 @@ struct LaunchProgress: Equatable {
                         liveFps = v
                     }
                 }
+                if let gpuRange = line.range(of: "gpu_ms=") {
+                    let tail = line[gpuRange.upperBound...]
+                    let token = tail.prefix { $0.isNumber || $0 == "." }
+                    if let g = Double(token), g > 0, g < 5000 {
+                        liveGpuMs = g
+                    }
+                }
                 if let fps = liveFps {
-                    detail = String(format: "Live · %.1f fps · %d mods active", fps, loadedMods)
+                    let gpuPart = liveGpuMs.map { String(format: " · GPU %.1f ms", $0) } ?? ""
+                    let modPart = loadedMods > 0 ? " · \(loadedMods) mods" : ""
+                    detail = String(format: "Live · %.1f fps%@%@", fps, gpuPart, modPart)
                 } else {
                     detail = loadedMods > 0 ? "Live in Metal · \(loadedMods) mods active" : "Live in native Metal"
                 }
@@ -150,6 +221,7 @@ final class Session: ObservableObject {
         }
     }
     @Published var running = false
+    @Published var stopping = false
     @Published var settingUp = false
     @Published var dmg: URL?
     @Published var arm64Dmg: URL?
@@ -177,6 +249,7 @@ final class Session: ObservableObject {
     private var timer: Timer?
     private var lastLogReadOffset: UInt64 = 0
     private var isRefreshingLog = false
+    private var userStopped = false
     private var modRefreshGeneration = 0
     private var tickCount = 0
 
@@ -562,6 +635,117 @@ final class Session: ObservableObject {
         if temporary, !running, let log { try? fm.removeItem(at: log) }
     }
 
+    /// Actually stops the running game, pre-pipeline, setup, or Wine server cleanly,
+    /// escalating to SIGKILL / wineserver -k9 if processes ignore SIGTERM.
+    func stopGame() {
+        guard running, !stopping else { return }
+        stopping = true
+        userStopped = true
+        status = "Stopping…"
+        launchProgress.stage = "Stopping processes…"
+        launchProgress.detail = "Terminating launcher script, pre-pipeline, and Wine server"
+
+        let proc = task
+        let pid = proc?.processIdentifier
+        let isSetup = settingUp
+        let currentRoot = root
+        let homeDir = NSHomeDirectory()
+
+        Task.detached(priority: .userInitiated) {
+            func runSilent(_ path: String, _ args: [String], env: [String: String]? = nil) {
+                guard FileManager.default.isExecutableFile(atPath: path) else { return }
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: path)
+                p.arguments = args
+                if let env {
+                    var merged = ProcessInfo.processInfo.environment
+                    for (k, v) in env { merged[k] = v }
+                    p.environment = merged
+                }
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = FileHandle.nullDevice
+                p.standardInput = FileHandle.nullDevice
+                try? p.run()
+                p.waitUntilExit()
+            }
+
+            func killWineServers(force: Bool) {
+                let flag = force ? "-k9" : "-k"
+                let prefixes = [
+                    currentRoot.appendingPathComponent("target/wineprefix-play").path,
+                    currentRoot.appendingPathComponent("target/wineprefix-arm64-play").path,
+                    currentRoot.appendingPathComponent("target/wineprefix-arm64-play-crossarch").path,
+                ]
+                let servers = [
+                    currentRoot.appendingPathComponent("target/wine-cx/bin/wineserver").path,
+                    currentRoot.appendingPathComponent("target/wine-arm64/bin/wineserver").path,
+                    "\(homeDir)/Library/Caches/winmac-macos-arm64/target/wine-arm64/bin/wineserver",
+                ]
+                for server in servers where FileManager.default.isExecutableFile(atPath: server) {
+                    for prefix in prefixes where FileManager.default.fileExists(atPath: prefix) {
+                        runSilent(server, [flag], env: ["WINEPREFIX": prefix])
+                    }
+                }
+            }
+
+            // 1. Politely stop child processes + launcher shell + Wine servers.
+            if let pid, pid > 0 {
+                runSilent("/usr/bin/pkill", ["-TERM", "-P", "\(pid)"])
+            }
+            proc?.terminate()
+            if !isSetup {
+                killWineServers(force: false)
+                runSilent("/usr/bin/pkill", ["-TERM", "-f", "target/(release|engine/release)/winmac|winmac-msc-worker"])
+            }
+
+            // 2. Wait up to 2.0 s for graceful exit.
+            for _ in 0..<10 {
+                if proc?.isRunning != true { break }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+
+            // 3. Escalate if still alive so Stop ALWAYS stops the game.
+            if proc?.isRunning == true {
+                if let pid, pid > 0 {
+                    runSilent("/usr/bin/pkill", ["-KILL", "-P", "\(pid)"])
+                    kill(pid, SIGKILL)
+                }
+                if !isSetup {
+                    killWineServers(force: true)
+                    runSilent("/usr/bin/pkill", ["-KILL", "-f", "winmac\\.exe|game_scarlett|winmac-msc-worker"])
+                }
+                for _ in 0..<10 {
+                    if proc?.isRunning != true { break }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                }
+            }
+
+            await MainActor.run {
+                self.stopping = false
+                if self.running {
+                    self.timer?.invalidate()
+                    self.timer = nil
+                    self.refresh(forceSync: true)
+                    let wasPlay = !self.settingUp && !self.benchmarking && !self.installingEngine
+                    let finishedLog = self.log
+                    self.running = false
+                    self.settingUp = false
+                    self.benchmarking = false
+                    self.installingEngine = false
+                    self.task = nil
+                    self.status = "Stopped"
+                    self.launchProgress.stage = "Stopped"
+                    self.launchProgress.detail = "Game and Wine stopped cleanly"
+                    self.launchProgress.isLive = false
+                    self.readF10()
+                    self.refreshEnvironmentCacheAsync()
+                    self.refreshModsAsync()
+                    if wasPlay { self.recordSessionReportIfEnabled(from: finishedLog) }
+                }
+            }
+        }
+    }
+
     /// Clears the running flag when the process is no longer alive (e.g. after a Wine crash that skipped the
     /// termination handler). Safe to call at any time.
     func forceResetIfDead() {
@@ -653,9 +837,14 @@ final class Session: ObservableObject {
                         self.status = proc.terminationStatus == 0 ? "Engine installed" : "Engine not installed"
                         return
                     }
-                    self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
+                    let stoppedByUser = self.userStopped
+                    self.userStopped = false
+                    self.stopping = false
+                    self.status = stoppedByUser ? "Stopped"
+                        : proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended")
+                        : "Exit code \(proc.terminationStatus)"
                     if !setup { self.recordSessionReportIfEnabled(from: file) }
-                    if proc.terminationStatus != 0 {
+                    if proc.terminationStatus != 0 && !stoppedByUser {
                         let tail = self.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             ? ((try? String(contentsOf: file, encoding: .utf8)) ?? "")
                             : self.output
@@ -664,12 +853,16 @@ final class Session: ObservableObject {
                     }
                 }
             }
+            userStopped = false
+            stopping = false
             try p.run()
             task = p
             output = ""
             running = true
             settingUp = setup
-            launchProgress.resetForStart(setup: setup, benchmarking: benchmarking)
+            let taskLabel = p.arguments?.first.map { URL(fileURLWithPath: $0).lastPathComponent }
+                ?? p.executableURL?.lastPathComponent ?? "winmac"
+            launchProgress.resetForStart(setup: setup, benchmarking: benchmarking, taskName: taskLabel, pid: p.processIdentifier)
             status = setup ? "Setting up" : launchProgress.stage
             // Poll every 1s during startup for smooth Progress Bar; throttle log reads to every 3s once live.
             timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in

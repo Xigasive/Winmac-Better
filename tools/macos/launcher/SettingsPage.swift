@@ -1,12 +1,77 @@
 // WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 import SwiftUI
 
+enum SettingsCategory: String, CaseIterable, Identifiable {
+    case picture = "Picture"
+    case world = "World & Lighting"
+    case effects = "Effects"
+    case speed = "Speed & Memory"
+    case controls = "Controls"
+    case game = "Session & HUD"
+    case switches = "All Switches"
+    var id: String { rawValue }
+
+    var tab: SettingsTab? {
+        switch self {
+        case .picture: .picture
+        case .world: .world
+        case .effects: .effects
+        case .speed: .speed
+        case .game: .game
+        case .controls, .switches: nil
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .picture: "display"
+        case .world: "globe.americas"
+        case .effects: "sparkles"
+        case .speed: "bolt.fill"
+        case .controls: "gamecontroller.fill"
+        case .game: "gauge.with.dots.needle.50percent"
+        case .switches: "switch.2"
+        }
+    }
+
+    var guideTitle: String {
+        switch self {
+        case .picture: "Display, Upscaling & Frame Generation"
+        case .world: "World Detail, Traffic & Crowds"
+        case .effects: "Post-Processing & Screen Effects"
+        case .speed: "Runtime, Memory, Shaders & SSD Cache"
+        case .controls: "Keyboard, Mouse, Gamepad & Auto Mod-Key Blocking"
+        case .game: "In-Game HUD, FPS Tracker & Session Logs"
+        case .switches: "Advanced Low-Level Switches"
+        }
+    }
+
+    var guideBody: String {
+        switch self {
+        case .picture:
+            "Controls resolution, lighting mode (RAYS), MetalFX upscaling, and 2x/3x Frame Generation. Tip for beginners: lowering Output Size (e.g. 1280×720) and keeping Lighting on Stand-in (RAYS=0) gives the biggest real FPS boost on fanless MacBook Airs."
+        case .world:
+            "Controls how many pedestrians, vehicles, and distant world details the CPU and GPU draw. Lowering these reduces CPU heat and helps keep frame rate steady while driving fast."
+        case .effects:
+            "Optional camera effects (Depth of Field, Vignette, Dark Edges, Heat Haze). Turning an effect off strips it out of the shaders to save GPU work — the next launch will re-prepare those few shaders once."
+        case .speed:
+            "Controls Wine runtime (Rosetta 2 vs Native ARM64EC), 16 GB low-RAM protection, shader pre-building, and the fast DirectStorage SSD texture cache. Keep the 16 GB preset ON for 16 GB Macs."
+        case .controls:
+            "Configure keyboard, mouse, and DualSense controller feedback. Good news for mod users: WinMac now automatically pauses game input ONLY while a mod menu (such as ViceMenu or ViceConsole) is open, then restores normal controls the instant you close it."
+        case .game:
+            "Controls the native Metal FPS/RAM/Temp overlay, automatic FPS comparison after each run, and raw session logs for troubleshooting."
+        case .switches:
+            "Every low-level WinMac environment switch in one searchable list. Beginners usually do not need to change these — pick a Quick Preset above instead."
+        }
+    }
+}
+
 struct SettingsPage: View {
     @ObservedObject var s: Session
     let open: (Page) -> Void
     /// The option whose explanation shows. The launcher keeps it while another page is open.
     @Binding var selection: String?
-    @State var tab = SettingsTab.picture
+    @State var category = SettingsCategory.picture
     @State private var search = ""
     @State private var onlyChanged = false
     @State private var tuneNote: String?
@@ -16,7 +81,16 @@ struct SettingsPage: View {
 
     private var allVisibleOptions: [Option] {
         let active = Set(s.settings.active.map(\.id))
-        let base = search.isEmpty ? tab.options : SettingsTab.allCases.flatMap(\.options)
+        let base: [Option]
+        if !search.isEmpty {
+            base = SettingsTab.allCases.flatMap(\.options) + inputOptions
+        } else if let tab = category.tab {
+            base = tab.options
+        } else if category == .controls {
+            base = inputOptions
+        } else {
+            base = []
+        }
         return base.filter { option in
             let available = active.contains(option.id) || option.id == selection || !(compute + hybrid).contains { $0.id == option.id }
             guard available else { return false }
@@ -33,61 +107,106 @@ struct SettingsPage: View {
     private var shown: [Option] { allVisibleOptions }
 
     private var totalChanged: Int {
-        SettingsTab.allCases.flatMap(\.options).filter { s.settings.values[$0.id] != nil }.count
+        (SettingsTab.allCases.flatMap(\.options) + inputOptions).filter { s.settings.values[$0.id] != nil }.count
     }
 
-    private func changedCount(in section: SettingsTab) -> Int {
-        section.options.filter { s.settings.values[$0.id] != nil }.count
-    }
-
-    private func icon(for section: SettingsTab) -> String {
-        switch section {
-        case .picture: "display"
-        case .world: "globe.americas"
-        case .effects: "sparkles"
-        case .speed: "bolt.fill"
-        case .game: "gamecontroller"
+    private func changedCount(in cat: SettingsCategory) -> Int {
+        if let tab = cat.tab {
+            return tab.options.filter { s.settings.values[$0.id] != nil }.count
         }
+        if cat == .controls {
+            return inputOptions.filter { s.settings.values[$0.id] != nil }.count
+        }
+        if cat == .switches {
+            return s.settings.extra.count
+        }
+        return 0
     }
 
     var body: some View {
-        SidePanel(title: "Explanation", shown: $inspector, width: 290) { page } side: {
-            Explanation(s: s, option: shown.first { $0.id == selection } ?? shown.first)
+        Group {
+            if category == .switches && search.isEmpty {
+                VStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        sectionBar
+                        categoryGuideCard(category)
+                    }
+                    .padding(.horizontal, 28).padding(.top, 20).padding(.bottom, 10)
+                    SwitchesPage(s: s) { key in
+                        if let holding = SettingsTab.holding(key),
+                           let cat = SettingsCategory.allCases.first(where: { $0.tab == holding }) {
+                            option_select(key, in: cat)
+                        } else {
+                            category = .controls
+                        }
+                    }
+                }
+            } else {
+                SidePanel(title: "Detailed Info", shown: $inspector, width: 290) { page } side: {
+                    Explanation(s: s, option: shown.first { $0.id == selection } ?? shown.first)
+                }
+            }
         }
         .toolbar {
             ToolbarItem {
-                Button { inspector.toggle() } label: { Label("Explanation", systemImage: "sidebar.right") }
-                    .help(inspector ? "Hide the explanation" : "Show the explanation")
+                Button { inspector.toggle() } label: { Label("Details", systemImage: "sidebar.right") }
+                    .help(inspector ? "Hide chip benchmarks & technical details" : "Show chip benchmarks & technical details")
             }
         }
         .onAppear {
-            if let selection, let holding = SettingsTab.holding(selection) { tab = holding }
-            else { selection = shown.first?.id }
+            if let selection, let holding = SettingsTab.holding(selection),
+               let cat = SettingsCategory.allCases.first(where: { $0.tab == holding }) {
+                category = cat
+            } else if selection == nil {
+                selection = shown.first?.id
+            }
         }
-        .onChange(of: tab) { if !shown.contains(where: { $0.id == selection }) { selection = shown.first?.id } }
+        .onChange(of: category) {
+            if !shown.contains(where: { $0.id == selection }) { selection = shown.first?.id }
+        }
+    }
+
+    private func option_select(_ key: String, in cat: SettingsCategory) {
+        selection = key
+        category = cat
     }
 
     private var page: some View {
         PageBody {
             F10Note(s: s, wins: s.f10Wins().filter { !ConfigMapping.personal.contains($0.id) })
             quickTuneBar
-            if search.isEmpty && tab == .picture { FramePath(settings: s.settings) }
             if search.isEmpty {
                 sectionBar
+                categoryGuideCard(category)
             } else {
                 HStack {
-                    Text("Searching all sections · \(shown.count) match\(shown.count == 1 ? "" : "es")")
+                    Text("Searching all categories · \(shown.count) match\(shown.count == 1 ? "" : "es")")
                         .font(.callout).foregroundStyle(.secondary)
                     Spacer()
                     Button("Clear search") { search = "" }.buttonStyle(.link)
                 }
             }
-            if search.isEmpty && tab == .speed { dstorageCacheCard }
-            if shown.isEmpty {
+            if search.isEmpty && category == .picture { FramePath(settings: s.settings) }
+            if search.isEmpty && category == .speed { dstorageCacheCard }
+            if search.isEmpty && category == .controls {
+                Controls(settings: s.settings)
+                Panel(spacing: 0) {
+                    ForEach(shown) { opt in
+                        if opt.id != shown.first?.id { Divider() }
+                        OptionRow(s: s, option: opt, selected: selection == opt.id) {
+                            selection = opt.id
+                        }.padding(.horizontal, -16)
+                        if opt.id == "WINMAC_KEYMAP" {
+                            Divider()
+                            DualSenseControls(settings: $s.settings, seed: s.profile.seed).padding(.vertical, 10)
+                        }
+                    }
+                }
+            } else if shown.isEmpty {
                 Panel {
                     HStack(spacing: 10) {
                         Image(systemName: "slider.horizontal.3").foregroundStyle(.secondary)
-                        Text(onlyChanged ? "No changed settings in this view." : "No setting matches “\(search)”.")
+                        Text(onlyChanged ? "No changed settings in this category." : "No setting matches “\(search)”.")
                             .foregroundStyle(.secondary)
                         Spacer()
                         if onlyChanged { Button("Show all") { onlyChanged = false } }
@@ -99,14 +218,37 @@ struct SettingsPage: View {
                     ForEach(shown) { option in
                         if option.id != shown.first?.id { Divider().padding(.leading, 16) }
                         OptionRow(s: s, option: option, selected: selection == option.id,
-                                  sectionBadge: search.isEmpty ? nil : SettingsTab.holding(option.id)?.rawValue) {
-                            selection = option.id; inspector = true
+                                  sectionBadge: search.isEmpty ? nil : (SettingsTab.holding(option.id)?.rawValue ?? "Controls")) {
+                            selection = option.id
                         }
                     }
                 }.card().clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
             if search.isEmpty { extras }
         }
+    }
+
+    private func categoryGuideCard(_ cat: SettingsCategory) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return HStack(alignment: .top, spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(mint.opacity(0.15))
+                    .frame(width: 34, height: 34)
+                Image(systemName: cat.icon)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(mint)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(cat.guideTitle).font(.subheadline.weight(.bold)).foregroundStyle(.white)
+                Text(cat.guideBody).font(.callout).foregroundStyle(.secondary).wraps()
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(mint.opacity(0.07), in: shape)
+        .overlay(shape.strokeBorder(mint.opacity(0.22), lineWidth: 1))
     }
 
     private var quickTuneBar: some View {
@@ -167,20 +309,29 @@ struct SettingsPage: View {
                         switches["WINMAC_FIDELITYFX_METALFX"] = "temporal"
                     }
 
-                    // Frame generation (macOS 26+ only; custom Metal 4 interpolator on Apple family 9+ M3–M5).
+                    // Frame generation (macOS 26+ only). Keep FG_OWN/FG_ALONE off on fanless or <=16 GB Macs
+                    // because dedicated FG queues add 18-24 ms present stalls on 10-core M4 Air.
+                    let useDedicatedFgQueue = fam >= 9 && ram >= 24 && !MacHardware.fanless
                     if hasMacOS26 {
                         switches["WINMAC_METALFX_FG"] = "1"
-                        if fam >= 9 {
-                            switches["WINMAC_METALFX_FG_OWN"] = "1"
-                            switches["WINMAC_METALFX_FG_ALONE"] = "1"
-                        } else {
-                            switches["WINMAC_METALFX_FG_OWN"] = "0"
-                            switches["WINMAC_METALFX_FG_ALONE"] = "0"
-                        }
+                        switches["WINMAC_METALFX_FG_OWN"] = useDedicatedFgQueue ? "1" : "0"
+                        switches["WINMAC_METALFX_FG_ALONE"] = useDedicatedFgQueue ? "1" : "0"
                     } else {
                         switches["WINMAC_METALFX_FG"] = "0"
                         switches["WINMAC_METALFX_FG_OWN"] = "0"
+                        switches["WINMAC_METALFX_FG_ALONE"] = "0"
                     }
+
+                    // Lossless GPU & CPU thermal optimizations (Barnes-Hut ambient, 2x2 wire resolve, cool Air sleep)
+                    switches["WINMAC_METAL_AMBIENT_SMOOTH"] = "1"
+                    switches["WINMAC_METAL_AMBIENT_BH"] = "1"
+                    switches["WINMAC_METAL_AMBIENT_HOLD_EARLY"] = "1"
+                    switches["WINMAC_WIRE_OVERLAY_STEADY_2X2"] = "1"
+                    switches["WINMAC_METAL_FAST_RGB9E5"] = "1"
+                    switches["WINMAC_FENCE_SLEEP"] = "1"
+                    switches["WINMAC_VIEW_QUICK"] = "1"
+                    switches["WINMAC_MAP_FOLD"] = "1"
+                    switches["WINMAC_READ_AHEAD_OFF"] = "movies.rpf"
 
                     // Memory & resolution tier by installed RAM + GPU family (M1–M5).
                     if ram <= 16 {
@@ -188,7 +339,7 @@ struct SettingsPage: View {
                         switches["WINMAC_FILE_CACHE_LEAN"] = "1"
                         switches["WINMAC_METAL_GOVERNOR"] = "1"
                         switches["WINMAC_METAL_GOVERNOR_GB"] = nil
-                        switches["WINMAC_METAL_ASYNC_REAP"] = "0"
+                        switches["WINMAC_METAL_ASYNC_REAP"] = "1"
                         switches["WINMAC_METAL_TEX_MIP_DROP"] = "1"
                         switches["WINMAC_DIRECT_TEXTURES"] = "0"
                         switches["WINMAC_METAL_BUF_HEAP_MB"] = "64"
@@ -277,7 +428,17 @@ struct SettingsPage: View {
                         "WINMAC_STEER_RAMP": "0",
                         "RAYS": "0",
                         "WINMAC_AMBIENT": "estimate",
+                        "WINMAC_METAL_AMBIENT_SMOOTH": "1",
+                        "WINMAC_METAL_AMBIENT_BH": "1",
+                        "WINMAC_METAL_AMBIENT_HOLD_EARLY": "1",
                         "WINMAC_METAL_AMBIENT_FAST_TRIG": "1",
+                        "WINMAC_WIRE_OVERLAY_STEADY_2X2": "1",
+                        "WINMAC_METAL_FAST_RGB9E5": "1",
+                        "WINMAC_FENCE_SLEEP": "1",
+                        "WINMAC_VIEW_QUICK": "1",
+                        "WINMAC_MAP_FOLD": "1",
+                        "WINMAC_READ_AHEAD_OFF": "movies.rpf",
+                        "WINMAC_METAL_ASYNC_REAP": "1",
                         "WINMAC_DEPTH_OF_FIELD": "0",
                         "WINMAC_HEAT_HAZE": "0",
                         "WINMAC_OUTPUT": "1280x720",
@@ -289,8 +450,8 @@ struct SettingsPage: View {
                     ]
                     if hasMacOS26 {
                         switches["WINMAC_METALFX_FG"] = "1"
-                        switches["WINMAC_METALFX_FG_OWN"] = fam >= 9 ? "1" : "0"
-                        switches["WINMAC_METALFX_FG_ALONE"] = fam >= 9 ? "1" : "0"
+                        switches["WINMAC_METALFX_FG_OWN"] = "0"
+                        switches["WINMAC_METALFX_FG_ALONE"] = "0"
                     }
                     applyTune("16 GB Low-RAM Smooth (M1–M5)", switches, enableLog: true, clearLowRamExtras: true)
                 }
@@ -363,10 +524,12 @@ struct SettingsPage: View {
                         "WINMAC_METAL_FRAME_OVERLAP": "0",
                     ]
                     if hasMacOS26 {
+                        let useDedicatedFgQueue = fam >= 9 && ram >= 24 && !MacHardware.fanless
                         switches["WINMAC_METALFX_FG"] = "1"
                         switches["WINMAC_METALFX_FG_PROJECT"] = "1"
                         switches["WINMAC_METALFX_FG_SETTLE"] = "1"
-                        switches["WINMAC_METALFX_FG_ALONE"] = "1"
+                        switches["WINMAC_METALFX_FG_OWN"] = useDedicatedFgQueue ? "1" : "0"
+                        switches["WINMAC_METALFX_FG_ALONE"] = useDedicatedFgQueue ? "1" : "0"
                     }
                     if ram <= 16 {
                         switches["WINMAC_SET"] = "16gb"
@@ -438,10 +601,12 @@ struct SettingsPage: View {
                         "WINMAC_READ_AHEAD_OFF": "movies.rpf",
                     ]
                     if hasMacOS26 {
+                        let useDedicatedFgQueue = fam >= 9 && ram >= 24 && !MacHardware.fanless
                         switches["WINMAC_METALFX_FG"] = "1"
                         switches["WINMAC_METALFX_FG_PROJECT"] = "1"
                         switches["WINMAC_METALFX_FG_SETTLE"] = "1"
-                        switches["WINMAC_METALFX_FG_ALONE"] = "1"
+                        switches["WINMAC_METALFX_FG_OWN"] = useDedicatedFgQueue ? "1" : "0"
+                        switches["WINMAC_METALFX_FG_ALONE"] = useDedicatedFgQueue ? "1" : "0"
                     }
                     if ram <= 16 {
                         switches["WINMAC_SET"] = "16gb"
@@ -558,27 +723,26 @@ struct SettingsPage: View {
     private var sectionBar: some View {
         HStack(alignment: .center, spacing: 10) {
             FlowLayout(spacing: 8, lineSpacing: 8) {
-                ForEach(SettingsTab.allCases) { section in
-                    let count = changedCount(in: section)
-                    let labelText = section == .speed ? "Speed & Cache" : section.rawValue
-                    Button { tab = section } label: {
+                ForEach(SettingsCategory.allCases) { cat in
+                    let count = changedCount(in: cat)
+                    Button { category = cat } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: icon(for: section))
-                            Text(labelText)
+                            Image(systemName: cat.icon)
+                            Text(cat.rawValue)
                             if count > 0 {
                                 Text("\(count)")
                                     .font(.caption2.weight(.bold)).monospacedDigit()
                                     .padding(.horizontal, 6).padding(.vertical, 1)
-                                    .background(tab == section ? Color.white.opacity(0.22) : mint.opacity(0.20), in: Capsule())
+                                    .background(category == cat ? Color.white.opacity(0.22) : mint.opacity(0.20), in: Capsule())
                             }
                         }
-                    }.buttonStyle(QuickChip(active: tab == section))
+                    }.buttonStyle(QuickChip(active: category == cat))
                 }
             }
             Spacer(minLength: 6)
-            if changedCount(in: tab) > 0 && search.isEmpty {
-                Button { resetSection(tab) } label: {
-                    Label("Reset tab", systemImage: "arrow.uturn.backward")
+            if changedCount(in: category) > 0 && search.isEmpty && category != .switches {
+                Button { resetCategory(category) } label: {
+                    Label("Reset category", systemImage: "arrow.uturn.backward")
                 }.buttonStyle(QuickChip()).disabled(s.running)
             }
         }
@@ -621,16 +785,18 @@ struct SettingsPage: View {
             : "Applied “\(name)”."
     }
 
-    private func resetSection(_ section: SettingsTab) {
+    private func resetCategory(_ cat: SettingsCategory) {
         tuneUndo = s.settings
-        for option in section.options {
-            s.settings.choose(option.id, nil)
+        if let tab = cat.tab {
+            for option in tab.options { s.settings.choose(option.id, nil) }
+        } else if cat == .controls {
+            for option in inputOptions { s.settings.choose(option.id, nil) }
         }
-        tuneNote = "Reset \(section.rawValue) back to defaults."
+        tuneNote = "Reset \(cat.rawValue) back to defaults."
     }
 
     @ViewBuilder private var extras: some View {
-        switch tab {
+        switch category {
         case .picture:
             if s.settings.hardwareRays, s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
                 note("This lighting mode leaves out some of your extra switches for tracing and replacement shaders.")
@@ -660,7 +826,7 @@ struct SettingsPage: View {
                     Text("Saved in bench-logs in the WinMac folder. Turn it on to look into a crash.").foregroundStyle(.secondary)
                 }.toggleStyle(.switch)
             }
-        case .world: EmptyView()
+        case .world, .controls, .switches: EmptyView()
         }
     }
 
@@ -806,19 +972,27 @@ struct OptionRow: View {
     }
 
     private func words(_ reason: String?) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let modified = s.settings.values[option.id] != nil
+        let description: String = {
+            if !hint.isEmpty { return hint }
+            if let info = Catalogue.app[option.id] {
+                return info.summary.isEmpty ? info.gist : info.summary
+            }
+            return ""
+        }()
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 7) {
-                Text(option.name).fontWeight(.medium)
+                Text(option.name).fontWeight(.semibold).foregroundStyle(.white)
+                if modified { Tag("Custom", color: mint) }
                 if let sectionBadge { Tag(sectionBadge) }
             }
             if let reason {
                 Text(reason).font(.callout).foregroundStyle(warning).wraps()
-            } else if select == nil {
-                // Controls has no explanation beside the list, so it shows the whole hint.
-                let text = hint.isEmpty ? Catalogue.app[option.id]?.summary ?? "" : hint
-                if !text.isEmpty { Text(text).font(.callout).foregroundStyle(.secondary).wraps() }
-            } else if let info = Catalogue.app[option.id] {
-                Text(info.gist).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+            } else if !description.isEmpty {
+                Text(description)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .wraps()
             }
         }.padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
     }

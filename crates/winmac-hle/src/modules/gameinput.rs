@@ -1012,10 +1012,12 @@ pub fn set_mod_block(flags: u32, vk_mask: Option<[u64; 4]>, pad_hold: u32) {
 
 /// F10 menu toggle (`mod_key_block` in `settings.ini`) that prevents keys
 /// overlapping with ViceHook / mod menus from leaking into the game:
-/// - `0`: off (normal gameplay input; native `set_mod_block` still works)
-/// - `1`: `hotkeys` (blocks F4, F5, Insert, `~`, Arrows, and Numpad 0–9)
-/// - `2`: `menu` (also blocks Enter, Backspace, mouse clicks, and pad D-pad/A/B)
-/// - `3`: `all` (blocks all game keyboard, mouse, and pad input; F10 still works)
+/// - `0`: `auto` (default — automatically pauses game input ONLY while a mod
+///   menu such as ViceMenu / ViceConsole is open, then restores normal controls
+///   the moment it closes; native `set_mod_block` also works)
+/// - `1`: `off` (normal gameplay input; only explicit `set_mod_block` works)
+/// - `2`: `hotkeys` (always blocks F4, F5, Insert, `~`, Arrows, and Numpad 0–9)
+/// - `3`: `all` (pauses all game keyboard, mouse, and pad input; F10 still works)
 pub fn set_f10_mod_key_block(mode: u8) {
     mod_block::set_f10_mode(mode);
 }
@@ -1026,7 +1028,10 @@ pub fn f10_mod_key_block() -> u8 {
 
 mod mod_block {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
 
     const BLOCK_KEYBOARD: u32 = 1;
     const BLOCK_PAD_NAV: u32 = 2;
@@ -1040,8 +1045,12 @@ mod mod_block {
 
     const PAD_NAV_BITS: u32 = UP | DOWN | LEFT | RIGHT | A | B;
     const EXPIRY_US: u64 = 500_000;
+    const AUTO_POLL_US: u64 = 25_000;
 
     static F10_MODE: AtomicU8 = AtomicU8::new(0);
+    static AUTO_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+    static AUTO_LAST_POLL_US: AtomicU64 = AtomicU64::new(0);
+    static AUTO_WATCHER: OnceLock<Mutex<ViceHookLogWatcher>> = OnceLock::new();
     static FLAGS: AtomicU32 = AtomicU32::new(0);
     static VK: [AtomicU64; 4] = [
         AtomicU64::new(0),
@@ -1052,8 +1061,123 @@ mod mod_block {
     static PAD_HOLD: AtomicU32 = AtomicU32::new(0);
     static AT_US: AtomicU64 = AtomicU64::new(0);
 
+    struct ViceHookLogWatcher {
+        path: Option<PathBuf>,
+        initialized: bool,
+        offset: u64,
+        tail_fragment: String,
+    }
+
+    impl ViceHookLogWatcher {
+        fn new() -> Self {
+            let path = std::env::var_os("WINMAC_MODS_DIR")
+                .filter(|v| !v.is_empty())
+                .map(|d| PathBuf::from(d).join("ViceHook.log"))
+                .or_else(|| {
+                    std::env::var("WINMAC_MODS")
+                        .ok()
+                        .filter(|v| matches!(v.trim(), "1" | "on" | "true"))
+                        .and_then(|_| std::env::current_exe().ok())
+                        .and_then(|exe| exe.parent().map(|p| p.join("mods").join("ViceHook.log")))
+                });
+            Self { path, initialized: false, offset: 0, tail_fragment: String::new() }
+        }
+
+        fn feed_chunk(&mut self, chunk: &str) -> Option<bool> {
+            let mut combined = String::with_capacity(self.tail_fragment.len() + chunk.len());
+            combined.push_str(&self.tail_fragment);
+            combined.push_str(chunk);
+            self.tail_fragment.clear();
+
+            let mut state_change: Option<bool> = None;
+            let ends_with_nl = combined.ends_with('\n') || combined.ends_with('\r');
+            let mut lines = combined.split('\n').peekable();
+            while let Some(raw) = lines.next() {
+                if lines.peek().is_none() && !ends_with_nl {
+                    // Keep incomplete trailing line (bounded) for the next poll.
+                    let kept = if raw.len() > 256 { &raw[raw.len() - 256..] } else { raw };
+                    self.tail_fragment.push_str(kept);
+                    break;
+                }
+                let line = raw.trim_end_matches('\r');
+                if line.contains(" has input now") {
+                    state_change = Some(true);
+                } else if line.contains(" let go; the game has it now")
+                    || line.contains(" let go;")
+                {
+                    state_change = Some(false);
+                }
+            }
+            state_change
+        }
+
+        fn poll(&mut self) -> Option<bool> {
+            let path = self.path.as_ref()?;
+            let len = std::fs::metadata(path).ok()?.len();
+            if !self.initialized {
+                // Start from EOF so entries from previous game sessions never lock input.
+                self.initialized = true;
+                self.offset = len;
+                return None;
+            }
+            if len < self.offset {
+                // Log file was truncated / recreated for a fresh session.
+                self.offset = 0;
+                self.tail_fragment.clear();
+            }
+            if len == self.offset {
+                return None;
+            }
+            let to_read = (len - self.offset).min(32 * 1024) as usize;
+            let mut file = std::fs::File::open(path).ok()?;
+            file.seek(SeekFrom::Start(self.offset)).ok()?;
+            let mut buf = vec![0u8; to_read];
+            let n = file.read(&mut buf).ok()?;
+            self.offset += n as u64;
+            if n == 0 {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&buf[..n]);
+            self.feed_chunk(&text)
+        }
+    }
+
+    fn poll_auto_menu_at(current_us: u64) {
+        let last = AUTO_LAST_POLL_US.load(Ordering::Relaxed);
+        if current_us.saturating_sub(last) < AUTO_POLL_US {
+            return;
+        }
+        if AUTO_LAST_POLL_US
+            .compare_exchange(last, current_us, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let watcher = AUTO_WATCHER.get_or_init(|| Mutex::new(ViceHookLogWatcher::new()));
+        if let Ok(mut guard) = watcher.try_lock()
+            && let Some(open) = guard.poll()
+        {
+            let prev = AUTO_MENU_OPEN.swap(open, Ordering::Release);
+            if prev != open {
+                if open {
+                    tracing::info!("mod_block: mod menu opened — pausing game input until menu closes");
+                } else {
+                    tracing::info!("mod_block: mod menu closed — game input restored");
+                }
+            }
+        }
+    }
+
+    fn auto_menu_blocked() -> bool {
+        f10_mode() == 0 && AUTO_MENU_OPEN.load(Ordering::Acquire)
+    }
+
     pub(super) fn set_f10_mode(mode: u8) {
-        F10_MODE.store(mode.min(3), Ordering::Release);
+        let clamped = mode.min(3);
+        F10_MODE.store(clamped, Ordering::Release);
+        if clamped != 0 {
+            AUTO_MENU_OPEN.store(false, Ordering::Release);
+        }
     }
 
     pub(super) fn f10_mode() -> u8 {
@@ -1091,12 +1215,20 @@ mod mod_block {
     }
 
     pub(super) fn mouse_blocked() -> bool {
-        f10_mode() >= 2
+        if f10_mode() == 0 {
+            poll_auto_menu_at(now());
+        }
+        auto_menu_blocked()
+            || f10_mode() >= 3
             || (active_at(now()) && (FLAGS.load(Ordering::Relaxed) & (BLOCK_MOUSE | BLOCK_MOUSE_POINTER)) != 0)
     }
 
     pub(super) fn pointer_blocked() -> bool {
-        f10_mode() >= 3
+        if f10_mode() == 0 {
+            poll_auto_menu_at(now());
+        }
+        auto_menu_blocked()
+            || f10_mode() >= 3
             || (active_at(now()) && (FLAGS.load(Ordering::Relaxed) & BLOCK_MOUSE_POINTER) != 0)
     }
 
@@ -1134,16 +1266,24 @@ mod mod_block {
         mouse: &mut PadState,
     ) {
         let mode = f10_mode();
-        if mode == 1 || mode == 2 {
-            keys.retain(|k| !is_mod_overlap_vk(k.virtual_key, mode == 2));
-            if mode == 2 {
+        if mode == 0 {
+            poll_auto_menu_at(current_us);
+            if AUTO_MENU_OPEN.load(Ordering::Acquire) {
+                keys.clear();
                 for pad in pads.iter_mut().flatten() {
-                    pad.buttons &= !PAD_NAV_BITS;
+                    pad.buttons = 0;
+                    pad.left_trigger = 0.0;
+                    pad.right_trigger = 0.0;
+                    pad.left_x = 0.0;
+                    pad.left_y = 0.0;
+                    pad.right_x = 0.0;
+                    pad.right_y = 0.0;
                 }
-                mouse.buttons = 0;
-                mouse.left_trigger = 0.0;
-                mouse.right_trigger = 0.0;
+                *mouse = PadState::default();
+                return;
             }
+        } else if mode == 2 {
+            keys.retain(|k| !is_mod_overlap_vk(k.virtual_key, false));
         } else if mode >= 3 {
             keys.clear();
             for pad in pads.iter_mut().flatten() {
@@ -1265,6 +1405,29 @@ mod mod_block {
             assert_eq!(pads2[0].unwrap().buttons, A);
 
             set(0, None, 0);
+        }
+
+        #[test]
+        fn vicehook_log_watcher_blocks_only_while_menu_is_open() {
+            let mut w = ViceHookLogWatcher {
+                path: None,
+                initialized: true,
+                offset: 0,
+                tail_fragment: String::new(),
+            };
+            assert_eq!(w.feed_chunk("[17:18:16.029] script ticks: 17.8 per second\r\n"), None);
+            assert_eq!(
+                w.feed_chunk("[17:18:18.504] input: ViceMenu has input now (0 below it)\r\n"),
+                Some(true)
+            );
+            assert_eq!(
+                w.feed_chunk("[17:18:19.908] input: ViceMenu let go; the game has it now\r\n"),
+                Some(false)
+            );
+            // Partial line split across two reads:
+            assert_eq!(w.feed_chunk("[17:21:13.217] input: ViceMenu has "), None);
+            assert_eq!(w.feed_chunk("input now (0 below it)\n"), Some(true));
+            assert_eq!(w.feed_chunk("[17:21:32.869] input: ViceMenu let go; the game has it now\n"), Some(false));
         }
     }
 }

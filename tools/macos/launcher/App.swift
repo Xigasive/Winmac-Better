@@ -41,8 +41,9 @@ enum Page: String, CaseIterable, Identifiable {
     case setup = "Setup", switches = "All switches", log = "Log", help = "Help"
     var id: String { rawValue }
     static let library: [Page] = [.play, .mods, .benchmarks]
-    static let configure: [Page] = [.settings, .controls, .configs]
-    static let system: [Page] = [.setup, .switches, .log, .help]
+    // All customization categories (Picture, World, Effects, Speed, Controls, Switches) live in Settings!
+    static let configure: [Page] = [.settings, .configs]
+    static let system: [Page] = [.setup, .log, .help]
     var icon: String {
         switch self {
         case .play: "play.circle.fill"
@@ -60,7 +61,7 @@ enum Page: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .play: "Launch, monitor readiness and pick a performance goal."
-        case .settings: "Presets, storage cache, display and performance tuning. Saved automatically."
+        case .settings: "All customization in one place — presets, display, lighting, speed, controls & switches, each explained before you change it."
         case .controls: "Keyboard, mouse and DualSense controller bindings."
         case .mods: "Manage .dll and .asi plugins from a single folder."
         case .configs: "Save, compare and apply shared player setups."
@@ -87,7 +88,12 @@ struct Launcher: View {
             sidebar.navigationSplitViewColumnWidth(min: 200, ideal: 218, max: 280)
         } detail: {
             detail
-                .safeAreaInset(edge: .top, spacing: 0) { update }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    VStack(spacing: 0) {
+                        update
+                        liveProcessBanner
+                    }
+                }
                 .navigationTitle((page ?? .play).rawValue)
                 .navigationSubtitle((page ?? .play).subtitle)
                 .toolbar {
@@ -249,6 +255,55 @@ struct Launcher: View {
         }
     }
 
+    @ViewBuilder private var liveProcessBanner: some View {
+        if s.running && page != .play {
+            let lp = s.launchProgress
+            HStack(spacing: 12) {
+                if s.stopping {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Circle().fill(lp.isLive ? steamGreenTop : mint).frame(width: 8, height: 8)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 8) {
+                        Text(lp.stage).font(.callout.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                        Tag(s.stopping ? "STOPPING" : lp.isLive ? "LIVE" : lp.percentText,
+                            color: s.stopping ? warning : lp.isLive ? steamGreenTop : mint)
+                        if let pid = lp.pid {
+                            Text("PID \(pid) · \(lp.elapsedText)")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if let last = lp.recentLines.last ?? (lp.detail.isEmpty ? nil : lp.detail) {
+                        Text(last)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                Spacer(minLength: 8)
+                if page != .log {
+                    Button { page = .log } label: {
+                        Label("Log", systemImage: "terminal.fill")
+                    }.buttonStyle(QuickChip())
+                }
+                Button { s.stopGame() } label: {
+                    Label(s.stopping ? "Stopping…" : "Stop", systemImage: "stop.fill")
+                }
+                .buttonStyle(QuickChip())
+                .foregroundStyle(.red)
+                .disabled(s.stopping)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 8)
+            .background(Color.black.opacity(0.45))
+            .overlay(alignment: .bottom) {
+                Rectangle().fill((lp.isLive ? steamGreenTop : mint).opacity(0.28)).frame(height: 1)
+            }
+        }
+    }
+
     @ViewBuilder private var update: some View {
         if let release = updater.available {
             HStack {
@@ -327,17 +382,55 @@ struct Launcher: View {
 
     var session: some View {
         Group {
-            Panel {
-                HStack {
-                    Text(s.status).font(.title3.bold())
+            Panel(spacing: 12) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(s.status).font(.title3.bold())
+                            if s.running {
+                                Tag(s.stopping ? "STOPPING" : s.launchProgress.isLive ? "LIVE" : s.launchProgress.percentText,
+                                    color: s.stopping ? warning : s.launchProgress.isLive ? steamGreenTop : mint)
+                                if let pid = s.launchProgress.pid {
+                                    Tag("PID \(pid)", color: .secondary)
+                                }
+                                Text(s.launchProgress.elapsedText)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(mint)
+                            }
+                        }
+                        Text(s.running
+                             ? "Active process: \(s.launchProgress.activeTaskName) — \(s.launchProgress.detail)"
+                             : s.settingUp ? "Keep WinMac open during setup. When setup completes, return to Play and choose your game."
+                             : "Quit from the game menu or press Stop. The live session output appears below.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                     Spacer()
+                    if s.running {
+                        Button { s.stopGame() } label: {
+                            Label(s.stopping ? "Stopping…" : "Stop Game", systemImage: "stop.fill")
+                        }
+                        .buttonStyle(QuickChip())
+                        .foregroundStyle(.red)
+                        .disabled(s.stopping)
+                    }
                     if let log = s.log {
                         Button("Show log in Finder") { NSWorkspace.shared.activateFileViewerSelecting([log]) }
                     }
                 }
-                Text(s.settingUp ? "Keep WinMac open during setup. When setup completes, return to Play and choose your game." : "Quit from the game menu or close its window. The latest output appears below.").foregroundStyle(.secondary)
-                Text(s.output.isEmpty ? "Waiting for output…" : String(s.output.suffix(1600)))
-                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                if s.running {
+                    ProgressView(value: min(max(s.launchProgress.fraction, 0.04), 1.0))
+                        .progressViewStyle(.linear)
+                        .tint(s.launchProgress.isLive ? steamGreenTop : mint)
+                }
+                ScrollView {
+                    Text(s.output.isEmpty ? "Waiting for process output…" : String(s.output.suffix(6000)))
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minHeight: 280, maxHeight: 460)
+                .padding(10)
+                .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             if s.profile.isolated {
                 Panel { Text("Separate launch profile. Use Play here to keep the wrapper’s Wine environment and permissions.") }

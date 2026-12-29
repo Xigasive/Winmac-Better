@@ -534,9 +534,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "mod_key_block",
         page: Page::Controls,
         label: "Block mod-overlap keys",
-        about: "Stops keys used by ViceHook / mod menus from leaking into the game. hotkeys: blocks F4/F5/Ins/~/Arrows/Numpad. menu: also blocks Enter/Backspace/clicks/pad nav. all: pauses game input for mods (F10 still opens this menu).",
+        about: "auto (default): automatically pauses game input ONLY while a mod menu (ViceMenu, ViceConsole, etc.) is open, then restores normal controls when closed. off: never auto-block. hotkeys: always block F4/F5/Ins/~/Arrows/Numpad. all: pause all game input (F10 still works).",
         target: Target::ModKeyBlock,
-        choices: &[c("off", 0.0), c("hotkeys", 1.0), c("menu", 2.0), c("all", 3.0)],
+        choices: &[c("auto", 0.0), c("off", 1.0), c("hotkeys", 2.0), c("all", 3.0)],
         when: When::Now,
     },
     Setting {

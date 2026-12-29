@@ -215,22 +215,29 @@ struct PlayPage: View {
     private var launchProgressCard: some View {
         let lp = s.launchProgress
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill((lp.isLive ? steamGreenTop : steamBlue).opacity(0.18))
-                        .frame(width: 34, height: 34)
-                    Image(systemName: lp.isLive ? "checkmark.circle.fill" : "bolt.horizontal.circle.fill")
+                        .fill((s.stopping ? warning : lp.isLive ? steamGreenTop : steamBlue).opacity(0.18))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: s.stopping ? "stop.circle.fill" : lp.isLive ? "checkmark.circle.fill" : "bolt.horizontal.circle.fill")
                         .font(.callout.weight(.bold))
-                        .foregroundStyle(lp.isLive ? steamGreenTop : mint)
+                        .foregroundStyle(s.stopping ? warning : lp.isLive ? steamGreenTop : mint)
                 }
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
                         Text(lp.stage).font(.headline).foregroundStyle(.white)
-                        Tag(lp.isLive ? "LIVE" : lp.percentText, color: lp.isLive ? steamGreenTop : mint)
+                        Tag(s.stopping ? "STOPPING" : lp.isLive ? "LIVE" : lp.percentText,
+                            color: s.stopping ? warning : lp.isLive ? steamGreenTop : mint)
+                        if let pid = lp.pid {
+                            Tag("PID \(pid)", color: .secondary)
+                        }
+                        if let thermal = lp.thermalLevel {
+                            Tag("Thermal: \(thermal)", color: thermal.contains("Hot") || thermal.contains("Critical") ? warning : steamGreenTop)
+                        }
                     }
-                    Text(lp.detail.isEmpty ? "Running in background…" : lp.detail)
+                    Text(lp.detail.isEmpty ? "Running \(lp.activeTaskName)…" : lp.detail)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -243,8 +250,15 @@ struct PlayPage: View {
                     .padding(.horizontal, 9).padding(.vertical, 4)
                     .background(Color.black.opacity(0.28), in: Capsule())
                 Button { open(.log) } label: {
-                    Label("Live Log", systemImage: "terminal.fill")
+                    Label("Full Log", systemImage: "terminal.fill")
                 }.buttonStyle(QuickChip())
+                Button { s.stopGame() } label: {
+                    Label(s.stopping ? "Stopping…" : "Stop", systemImage: "stop.fill")
+                }
+                .buttonStyle(QuickChip(active: false))
+                .foregroundStyle(.red)
+                .disabled(s.stopping)
+                .help("Force-stop the running game, pre-pipeline, and Wine processes")
             }
 
             // Smooth animated progress bar
@@ -255,7 +269,7 @@ struct PlayPage: View {
                         .fill(Color.white.opacity(0.10))
                     Capsule()
                         .fill(LinearGradient(
-                            colors: lp.isLive ? [steamGreenTop, mint] : [steamBlue, mint],
+                            colors: s.stopping ? [warning, .red] : lp.isLive ? [steamGreenTop, mint] : [steamBlue, mint],
                             startPoint: .leading,
                             endPoint: .trailing
                         ))
@@ -265,30 +279,63 @@ struct PlayPage: View {
             }
             .frame(height: 8)
 
-            // Milestone pills
-            HStack(spacing: 12) {
-                launchStepPill("Wine", done: lp.fraction >= 0.25)
-                launchStepPill("Shaders", done: lp.fraction >= 0.58)
-                launchStepPill("Mods", done: lp.fraction >= 0.72)
-                launchStepPill("Metal", done: lp.fraction >= 0.88)
-                launchStepPill("In Game", done: lp.isLive)
-                Spacer()
+            // 5-stage visual process pipeline
+            FlowLayout(spacing: 12, lineSpacing: 6) {
+                launchStepPill("1. Wine", done: lp.fraction >= 0.25, active: lp.fraction > 0 && lp.fraction < 0.25)
+                launchStepPill("2. Shaders", done: lp.fraction >= 0.58, active: lp.fraction >= 0.25 && lp.fraction < 0.58)
+                launchStepPill("3. Mods", done: lp.fraction >= 0.72, active: lp.fraction >= 0.58 && lp.fraction < 0.72)
+                launchStepPill("4. Metal GPU", done: lp.fraction >= 0.88, active: lp.fraction >= 0.72 && lp.fraction < 0.88)
+                launchStepPill("5. In Game", done: lp.isLive, active: lp.fraction >= 0.88 && !lp.isLive)
+            }
+
+            // Live mini process log so the user sees what the app is doing in real time
+            if !lp.recentLines.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text("LIVE PROCESS ACTIVITY (\(lp.activeTaskName))")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(mint.opacity(0.85))
+                        Spacer()
+                        if let fps = lp.liveFps {
+                            Text(String(format: "%.1f FPS", fps) + (lp.liveGpuMs.map { String(format: " · GPU %.1f ms", $0) } ?? ""))
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(steamGreenTop)
+                        }
+                    }
+                    ForEach(Array(lp.recentLines.suffix(4).enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.82))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.black.opacity(0.34), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
             }
         }
         .padding(16)
-        .background(steamSurface.opacity(0.88), in: shape)
-        .overlay(shape.strokeBorder((lp.isLive ? steamGreenTop : mint).opacity(0.32), lineWidth: 1))
+        .background(steamSurface.opacity(0.90), in: shape)
+        .overlay(shape.strokeBorder((s.stopping ? warning : lp.isLive ? steamGreenTop : mint).opacity(0.35), lineWidth: 1))
     }
 
-    private func launchStepPill(_ label: String, done: Bool) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                .font(.caption2)
-                .foregroundStyle(done ? steamGreenTop : .secondary.opacity(0.6))
+    private func launchStepPill(_ label: String, done: Bool, active: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            if active {
+                ProgressView().controlSize(.mini).scaleEffect(0.75)
+            } else {
+                Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                    .font(.caption2)
+                    .foregroundStyle(done ? steamGreenTop : .secondary.opacity(0.6))
+            }
             Text(label)
-                .font(.caption2.weight(done ? .semibold : .regular))
-                .foregroundStyle(done ? .white : .secondary)
+                .font(.caption2.weight(done || active ? .semibold : .regular))
+                .foregroundStyle(active ? mint : done ? .white : .secondary)
         }
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background((active ? mint.opacity(0.14) : done ? steamGreenTop.opacity(0.12) : Color.white.opacity(0.04)), in: Capsule())
     }
 
     private var statusStrip: some View {
@@ -436,9 +483,13 @@ struct PlayPage: View {
                     }.buttonStyle(Primary()).keyboardShortcut(.return, modifiers: .command)
                 }
                 if s.running {
-                    Button("Stop") { s.forceResetIfDead() }
-                        .buttonStyle(SteamGlassButton())
-                        .help("Clear the running state if the game is no longer open")
+                    Button { s.stopGame() } label: {
+                        Label(s.stopping ? "Stopping…" : "Stop Game", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(SteamGlassButton())
+                    .foregroundStyle(.red)
+                    .disabled(s.stopping)
+                    .help("Stop the running game, pre-pipeline, and Wine server cleanly")
                 } else if !s.settings.exe.isEmpty {
                     Button("Change game…") { s.choose("exe") }.buttonStyle(SteamGlassButton())
                 }
