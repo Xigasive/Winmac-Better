@@ -287,6 +287,9 @@ struct Launcher: View {
                                 .font(.system(.caption2, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
+                        if let activeStep = lp.steps.first(where: { $0.state == .active }) {
+                            Tag(activeStep.meta.isEmpty ? activeStep.step.shortTitle : "\(activeStep.step.shortTitle) · \(activeStep.meta)", color: mint)
+                        }
                     }
                     if let last = lp.recentLines.last ?? (lp.detail.isEmpty ? nil : lp.detail) {
                         Text(last)

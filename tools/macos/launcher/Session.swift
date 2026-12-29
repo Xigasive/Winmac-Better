@@ -11,20 +11,63 @@ WinMac translates shaders from the game’s shader pack before play, pre-warming
 To avoid in-game pipeline stutters altogether, use Settings → Speed and memory → Prepare all (or select All pipelines before launch) to prebuild the full Metal pipeline archive outside the game.
 """
 
+enum LaunchStepID: Int, CaseIterable, Identifiable, Equatable {
+    case runtime = 0
+    case shaders = 1
+    case mods = 2
+    case metal = 3
+    case title = 4
+    case firstFrame = 5
+    case windowLive = 6
+
+    var id: Int { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .runtime: return "1. Wine"
+        case .shaders: return "2. Prebuild"
+        case .mods: return "3. Mods"
+        case .metal: return "4. Metal & Cache"
+        case .title: return "5. Title Boot"
+        case .firstFrame: return "6. First Frame"
+        case .windowLive: return "7. Window Open"
+        }
+    }
+}
+
+enum LaunchStepState: Equatable {
+    case pending, active, done
+}
+
+struct LaunchSubStep: Identifiable, Equatable {
+    let step: LaunchStepID
+    var state: LaunchStepState = .pending
+    var meta: String = ""
+    var id: Int { step.rawValue }
+}
+
 struct LaunchProgress: Equatable {
     var fraction: Double = 0.0
     var stage: String = "Idle"
     var detail: String = ""
     var isLive: Bool = false
+    var windowRevealed: Bool = false
+    var backendReady: Bool = false
     var startedAt: Date?
     var elapsedSeconds: Int = 0
     var loadedMods: Int = 0
+    var shardsDone: Int = 0
+    var shardsTotal: Int = 0
+    var pipesLeft: Int?
+    var dstorageQueues: Int = 0
     var liveFps: Double?
     var liveGpuMs: Double?
+    var liveRamGiB: Double?
     var thermalLevel: String?
     var pid: Int32?
     var activeTaskName: String = ""
     var recentLines: [String] = []
+    var steps: [LaunchSubStep] = LaunchStepID.allCases.map { LaunchSubStep(step: $0) }
 
     var elapsedText: String {
         let m = elapsedSeconds / 60
@@ -36,20 +79,53 @@ struct LaunchProgress: Equatable {
         "\(Int((min(max(fraction, 0), 1) * 100).rounded()))%"
     }
 
+    private mutating func setStep(_ id: LaunchStepID, _ state: LaunchStepState, meta: String? = nil) {
+        let idx = id.rawValue
+        guard steps.indices.contains(idx) else { return }
+        if state == .active || state == .done {
+            // Mark earlier steps done if they were still active/pending.
+            for prev in 0..<idx {
+                if steps[prev].state != .done {
+                    steps[prev].state = .done
+                    if steps[prev].meta.isEmpty { steps[prev].meta = "Done" }
+                }
+            }
+        }
+        // Never regress a completed step back to pending/active unless reset.
+        if steps[idx].state == .done && state != .done {
+            if let meta, !meta.isEmpty { steps[idx].meta = meta }
+            return
+        }
+        steps[idx].state = state
+        if let meta { steps[idx].meta = meta }
+    }
+
     mutating func resetForStart(setup: Bool, benchmarking: Bool, taskName: String = "", pid: Int32? = nil) {
-        fraction = setup ? 0.08 : 0.06
-        stage = setup ? "Starting setup…" : (benchmarking ? "Starting benchmark…" : "Starting WinMac & Wine…")
-        detail = setup ? "Checking tools and environment" : "Preparing Wine prefix and launch switches"
+        fraction = setup ? 0.06 : 0.04
+        stage = setup ? "Starting setup…" : (benchmarking ? "Starting benchmark…" : "Starting Wine & runtime…")
+        detail = setup ? "Checking tools and environment" : "Preparing Wine prefix and launch switches (game window waits until backend is ready)"
         isLive = false
+        windowRevealed = false
+        backendReady = false
         startedAt = Date()
         elapsedSeconds = 0
         loadedMods = 0
+        shardsDone = 0
+        shardsTotal = 0
+        pipesLeft = nil
+        dstorageQueues = 0
         liveFps = nil
         liveGpuMs = nil
+        liveRamGiB = nil
         thermalLevel = nil
         self.pid = pid
         activeTaskName = taskName.isEmpty ? (setup ? "setup.sh" : benchmarking ? "benchmark.py" : "repro-native.sh") : taskName
         recentLines = []
+        steps = LaunchStepID.allCases.map { LaunchSubStep(step: $0) }
+        if !setup {
+            steps[0].state = .active
+            steps[0].meta = "Booting"
+        }
     }
 
     private static func stripANSI(_ s: String) -> String {
@@ -120,89 +196,156 @@ struct LaunchProgress: Equatable {
             }
 
             if line.contains("Compiling ") && !isLive {
-                if fraction < 0.18 { fraction = 0.18 }
+                fraction = max(fraction, 0.08)
+                setStep(.runtime, .active, meta: "Building")
                 stage = "Building WinMac binary…"
                 detail = String(line.prefix(88))
-            } else if line.contains("Finished `release`") || line.contains("play-main-mac.sh:") {
-                if fraction < 0.25 { fraction = 0.25 }
-                stage = "Launching Wine runtime…"
-                detail = line.contains("lighting:") ? line : "Runtime ready, starting pre-flight"
+            } else if line.contains("play-main-mac.sh:") || line.contains("switch set ") || line.contains("msync: up and running") {
+                fraction = max(fraction, 0.12)
+                setStep(.runtime, .done, meta: line.contains("msync") ? "msync ✓" : "Ready")
+                stage = "Wine runtime ready"
+                detail = line.contains("lighting:") ? line : "Wine runtime active — starting shader prebuild"
             } else if line.contains("Metal pipeline preparation log:") || line.contains("WINMAC_STAGE pipelines") {
-                if fraction < 0.34 { fraction = 0.34 }
-                stage = "Preparing Metal pipelines…"
-                detail = "Pre-building pipelines before play so the game runs smoother"
+                fraction = max(fraction, 0.15)
+                setStep(.shaders, .active, meta: "Scanning")
+                stage = "Pre-building Metal pipelines…"
+                detail = "Scanning shader archive & pipeline cache before launching game"
             } else if line.contains("Shader preparation log:") || line.contains("shader cache dir=") {
-                if fraction < 0.36 { fraction = 0.36 }
-                stage = "Preparing shaders…"
-                detail = "Scanning shader cache & Metal IR"
+                fraction = max(fraction, 0.16)
+                setStep(.shaders, .active, meta: "Cache check")
+                stage = "Checking shader cache…"
+                detail = "Verifying translated shader IR"
             } else if line.contains(" of ") && line.contains(" containers (") {
                 // Pre-pipeline progress: e.g. "shaders.rpf: 12000 of 26503 containers (45%)"
                 if let lp = line.range(of: "("), let rp = line.range(of: "%)", range: lp.upperBound..<line.endIndex),
                    let pct = Double(line[lp.upperBound..<rp.lowerBound]) {
-                    fraction = max(fraction, 0.36 + (pct / 100.0) * 0.22)
+                    fraction = max(fraction, 0.16 + (pct / 100.0) * 0.12)
+                    setStep(.shaders, .active, meta: "\(Int(pct))%")
                     stage = "Pre-building shaders (\(Int(pct))%)…"
                     detail = String(line.prefix(96))
                 }
+            } else if line.contains("Shader pack scan skipped") || line.contains("Shader preparation complete") || (line.contains("containers") && line.contains("already cached")) {
+                fraction = max(fraction, 0.28)
+                setStep(.shaders, .done, meta: line.contains("skipped") || line.contains("cached") ? "Cached ✓" : "Built ✓")
+                stage = "Shader prebuild complete"
+                detail = "Shader archive ready — loading mods and patches"
+            } else if line.contains("mods: preloaded runtime shim") {
+                fraction = max(fraction, 0.32)
+                setStep(.mods, .active, meta: "Shims")
+                stage = "Loading ARM64EC mod shims…"
+                detail = "Preloading runtime protection shims"
+            } else if line.contains("mods: loaded") || line.contains("mod            loaded") {
+                if line.contains("mods: loaded") { loadedMods += 1 }
+                fraction = max(fraction, 0.38)
+                setStep(.mods, .active, meta: "\(max(loadedMods, 1)) loaded")
+                stage = "Loading mods (\(max(loadedMods, 1)))…"
+                detail = "\(max(loadedMods, 1)) plugin\(loadedMods == 1 ? "" : "s") loaded cleanly"
+            } else if line.contains("WINMAC_BOOT_STAGE backend_start") {
+                fraction = max(fraction, 0.42)
+                setStep(.mods, .done, meta: loadedMods > 0 ? "\(loadedMods) mods" : "None")
+                setStep(.metal, .active, meta: "Starting")
+                stage = "Preparing Metal 4 backend…"
+                detail = "Initializing GPU device & pipeline cache before opening game window"
+            } else if line.contains("loading pipeline cache ") && line.contains(" shards") {
+                // Parse e.g. "winmac_metal: loading pipeline cache 50/108 shards..."
+                let nums = line.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+                if nums.count >= 2 {
+                    shardsDone = nums[0]
+                    shardsTotal = max(nums[1], 1)
+                    let frac = Double(shardsDone) / Double(shardsTotal)
+                    fraction = max(fraction, 0.44 + frac * 0.16)
+                    setStep(.metal, .active, meta: "Shards \(shardsDone)/\(shardsTotal)")
+                    stage = "Loading Metal cache (\(shardsDone)/\(shardsTotal) shards)…"
+                    detail = "Parallel-loading Metal 4 binary archives before opening window"
+                }
+            } else if line.contains("Metal 4 command path active") {
+                fraction = max(fraction, 0.62)
+                setStep(.metal, .active, meta: "Metal 4 ✓")
+                stage = "Metal 4 queue & workers ready…"
+                detail = "Starting MSC shader workers and MetalFX scaler"
+            } else if line.contains("MSC worker pool enabled") || line.contains("texture view pool 1") || line.contains("reusing prewarmed MetalFX") {
+                fraction = max(fraction, 0.65)
+                let meta = line.contains("MSC") ? "MSC pool" : line.contains("view pool") ? "ViewPool" : "MetalFX"
+                setStep(.metal, .active, meta: meta)
+                detail = String(line.prefix(96))
+            } else if line.contains("WINMAC_BOOT_STAGE backend_ready") || line.contains("Metal device ready through the bridge") {
+                backendReady = true
+                fraction = max(fraction, 0.68)
+                setStep(.metal, .done, meta: shardsTotal > 0 ? "\(shardsTotal) shards ✓" : "Ready ✓")
+                stage = "Metal backend ready"
+                detail = "GPU device, cache & Metal 4 ready — starting game executable"
+            } else if line.contains("WINMAC_BOOT_STAGE title_start") {
+                fraction = max(fraction, 0.72)
+                setStep(.title, .active, meta: "Booting exe")
+                stage = "Booting game executable…"
+                detail = "Initializing title memory arena & DirectStorage (window stays hidden until ready)"
+            } else if line.contains("WINMAC_PAGER_ARENA") || line.contains("dstorage: queue") || line.contains("GameInputCreate") {
+                if line.contains("dstorage: queue") { dstorageQueues += 1 }
+                fraction = max(fraction, 0.76)
+                let meta = dstorageQueues > 0 ? "DS ×\(dstorageQueues)" : "Memory ✓"
+                setStep(.title, .active, meta: meta)
+                stage = "Initializing game storage & input…"
+                detail = dstorageQueues > 0 ? "DirectStorage queues ready (\(dstorageQueues)) · loading startup archives" : "Title memory arena & input ready"
+            } else if line.contains("WINMAC_DEFER_WINDOW:") {
+                fraction = max(fraction, 0.80)
+                setStep(.title, .done, meta: "Ready ✓")
+                setStep(.firstFrame, .active, meta: "Window held")
+                stage = "Preparing first rendered frame…"
+                detail = "Window kept hidden until Metal attaches layer and renders first frame"
+            } else if line.contains("frame presented") && line.contains("frame=1") {
+                fraction = max(fraction, 0.88)
+                setStep(.firstFrame, .active, meta: "Frame 1")
+                stage = "Attaching Metal layer & compiling first frame…"
+                detail = "Waiting for initial scene frame before revealing game window"
             } else if line.contains("Shaders ") && line.contains(" left") {
-                // Parse e.g. "Shaders 42 left · 310 done"
                 let nums = line.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
                 if nums.count >= 2 {
                     let left = nums[0], done = nums[1]
+                    pipesLeft = left
                     let total = max(left + done, 1)
                     let shaderFrac = Double(done) / Double(total)
-                    fraction = max(fraction, 0.36 + shaderFrac * 0.24)
-                    stage = "Translating shaders (\(done)/\(total))…"
-                    detail = "\(left) remaining · \(done) compiled"
+                    if !isLive {
+                        fraction = max(fraction, 0.84 + shaderFrac * 0.10)
+                        setStep(.firstFrame, .active, meta: "\(left) left")
+                        stage = "Compiling initial shaders (\(done)/\(total))…"
+                    }
+                    detail = "\(left) shaders remaining · \(done) compiled"
                 }
-            } else if line.contains("Shader pack scan skipped") || line.contains("Shader preparation complete") {
-                if fraction < 0.58 { fraction = 0.58 }
-                stage = "Shaders ready"
-                detail = "Shader cache matched — booting game executable"
-            } else if line.contains("mods: preloaded runtime shim") {
-                if fraction < 0.68 { fraction = 0.68 }
-                stage = "Loading ARM64EC mod shims…"
-                detail = "Preloading runtime protection shims"
-            } else if line.contains("mods: loaded") {
-                loadedMods += 1
-                if fraction < 0.76 { fraction = 0.76 }
-                stage = "Loading mods (\(loadedMods))…"
-                detail = "\(loadedMods) plugin\(loadedMods == 1 ? "" : "s") loaded cleanly"
-            } else if line.contains("loading pipeline cache ") && line.contains(" shards") {
-                // Parse e.g. "winmac_metal: loading pipeline cache 50/236 shards..."
-                let nums = line.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-                if nums.count >= 2 {
-                    let done = nums[0], total = max(nums[1], 1)
-                    let frac = Double(done) / Double(total)
-                    fraction = max(fraction, 0.78 + frac * 0.10)
-                    stage = "Loading Metal cache (\(done)/\(total))…"
-                    detail = "Parallel-loading Metal 4 pipeline archives"
+            } else if line.contains("WINMAC_BOOT_STAGE window_open") || line.contains("window revealed (WINMAC_DEFER_WINDOW)") {
+                windowRevealed = true
+                fraction = max(fraction, 0.96)
+                setStep(.firstFrame, .done, meta: "Frame ✓")
+                setStep(.windowLive, .active, meta: "Revealed ✓")
+                stage = "Game window open"
+                detail = "Backend and first frame ready — game window revealed"
+            } else if line.contains("memory at periodic: device ") {
+                if let r = line.range(of: "device ") {
+                    let token = line[r.upperBound...].prefix { $0.isNumber || $0 == "." }
+                    if let gib = Double(token), gib > 0 { liveRamGiB = gib }
                 }
-            } else if line.contains("WINMAC_GPU=metal:") || line.contains("winmac_metal: App Nap off") || line.contains("FidelityFX: Apple's MetalFX") {
-                if fraction < 0.88 { fraction = 0.88 }
-                stage = "Initializing Metal renderer…"
-                detail = loadedMods > 0 ? "Metal backend ready · \(loadedMods) mods active" : "Native Metal + MetalFX ready"
-            } else if line.contains("winmac_metal: residency requests") || line.contains("fps=") || line.contains("avg_fps=") {
+            } else if line.contains("metal frame summary") || line.contains("fps=") || line.contains("avg_fps=") {
                 fraction = 1.0
                 isLive = true
+                windowRevealed = true
+                setStep(.firstFrame, .done, meta: "Frame ✓")
+                setStep(.windowLive, .done, meta: "Live")
                 stage = "Game running"
                 if let fpsRange = line.range(of: "fps=") {
                     let tail = line[fpsRange.upperBound...]
                     let token = tail.prefix { $0.isNumber || $0 == "." }
-                    if let v = Double(token), v > 0, v < 500 {
-                        liveFps = v
-                    }
+                    if let v = Double(token), v > 0, v < 500 { liveFps = v }
                 }
                 if let gpuRange = line.range(of: "gpu_ms=") {
                     let tail = line[gpuRange.upperBound...]
                     let token = tail.prefix { $0.isNumber || $0 == "." }
-                    if let g = Double(token), g > 0, g < 5000 {
-                        liveGpuMs = g
-                    }
+                    if let g = Double(token), g > 0, g < 5000 { liveGpuMs = g }
                 }
                 if let fps = liveFps {
                     let gpuPart = liveGpuMs.map { String(format: " · GPU %.1f ms", $0) } ?? ""
+                    let ramPart = liveRamGiB.map { String(format: " · Metal %.1f GiB", $0) } ?? ""
                     let modPart = loadedMods > 0 ? " · \(loadedMods) mods" : ""
-                    detail = String(format: "Live · %.1f fps%@%@", fps, gpuPart, modPart)
+                    detail = String(format: "Live · %.1f fps%@%@%@", fps, gpuPart, ramPart, modPart)
+                    steps[LaunchStepID.windowLive.rawValue].meta = String(format: "%.0f fps", fps)
                 } else {
                     detail = loadedMods > 0 ? "Live in Metal · \(loadedMods) mods active" : "Live in native Metal"
                 }
@@ -577,9 +720,9 @@ final class Session: ObservableObject {
             if launchProgress.elapsedSeconds != secs {
                 launchProgress.elapsedSeconds = secs
             }
-            // Gently advance indeterminate startup progress while waiting between milestones
-            if !launchProgress.isLive && !settingUp && launchProgress.fraction < 0.22 {
-                launchProgress.fraction = min(0.22, launchProgress.fraction + 0.008)
+            // Gently advance initial boot bar only before real stage markers arrive
+            if !launchProgress.isLive && !settingUp && launchProgress.fraction < 0.10 {
+                launchProgress.fraction = min(0.10, launchProgress.fraction + 0.005)
             }
         }
         guard let logFile = log else { return }

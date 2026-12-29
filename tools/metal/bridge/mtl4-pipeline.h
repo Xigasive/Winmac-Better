@@ -877,9 +877,10 @@ static void init_cache(const char *given, BOOL archive_write)
                 __block _Atomic u64 total_loaded4 = 0;
                 __block _Atomic u64 refused4 = 0;
                 dispatch_queue_t load_q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-                if (total_shards_all >= 20) {
+                if (total_shards_all >= 1) {
                     fprintf(stderr, "winmac_metal: loading pipeline cache 0/%llu shards...\n",
                             (unsigned long long)total_shards_all);
+                    fflush(stderr);
                 }
                 for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
                     int count = found_n[kind];
@@ -905,9 +906,10 @@ static void init_cache(const char *given, BOOL archive_write)
                                             p.lastPathComponent.UTF8String ?: "?", lerr.localizedDescription.UTF8String ?: "?");
                                 }
                                 u64 done = atomic_fetch_add(&done_all, 1) + 1;
-                                if (total_shards_all >= 20 && (done % 25 == 0 || done == total_shards_all)) {
+                                if (total_shards_all >= 1 && (done % 10 == 0 || done == total_shards_all)) {
                                     fprintf(stderr, "winmac_metal: loading pipeline cache %llu/%llu shards...\n",
                                             (unsigned long long)done, (unsigned long long)total_shards_all);
+                                    fflush(stderr);
                                 }
                             }
                         });

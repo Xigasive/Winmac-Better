@@ -1383,6 +1383,13 @@ impl Metal {
         let now = Instant::now();
         LAST_PRESENT_NS.store(now.duration_since(epoch()).as_nanos().max(1) as u64, Ordering::Relaxed);
         let since = *p.since.get_or_insert(now);
+        // Reveal the deferred game window once the Metal layer has presented a real frame
+        // (or after 5 s of initial shader warm-up), avoiding an empty black window during boot.
+        if crate::is_window_deferred()
+            && ((texture != 0 && (frame >= 2 || args.pipes_left == 0)) || now.duration_since(since) >= Duration::from_secs(5))
+        {
+            crate::reveal_deferred_window(if texture != 0 { "first rendered frame ready" } else { "warm-up ready" });
+        }
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
         crate::lamps::frame(GPU_NS.load(Ordering::Relaxed));

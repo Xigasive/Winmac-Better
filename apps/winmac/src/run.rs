@@ -1002,6 +1002,10 @@ pub fn run(
     if let Some(line) = winmac_gpu::profile::start(titled) {
         println!("profile        {line}");
     }
+    // Prepare the native Metal backend (device, parallel pipeline cache shards, Metal 4 queue,
+    // MSC worker pool) BEFORE the title starts and creates any window.
+    let _ = winmac_gpu::prepare_backend_eagerly();
+    eprintln!("WINMAC_BOOT_STAGE title_start");
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let joined = main.join();

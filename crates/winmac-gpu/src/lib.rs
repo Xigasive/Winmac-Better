@@ -617,6 +617,104 @@ pub fn memory_writable(at: usize, len: usize) -> Option<bool> {
     metal::bridge::memory_writable(at, len)
 }
 
+/// Whether the game's stand-in window stays hidden until the Metal backend
+/// (device, pipeline cache, Metal 4 queue, layer) and the first rendered frame
+/// are ready (`WINMAC_DEFER_WINDOW`, default on for `WINMAC_GPU=metal`; set `0`
+/// to show the window immediately on `CreateWindow`/`ShowWindow`).
+pub fn defer_window_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !metal::on() {
+            return false;
+        }
+        std::env::var("WINMAC_DEFER_WINDOW").as_deref().map(str::trim) != Ok("0")
+    })
+}
+
+static DEFERRED_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WINDOW_REVEALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Registers the hidden stand-in `HWND` so `host::title_window()` can attach
+/// the Metal layer while the window stays hidden, and `reveal_deferred_window`
+/// can show it once the backend and first frame are ready.
+pub fn register_deferred_window(hwnd: usize) {
+    if hwnd != 0 && defer_window_enabled() {
+        DEFERRED_HWND.store(hwnd, std::sync::atomic::Ordering::Release);
+        tracing::info!("WINMAC_DEFER_WINDOW: holding game window hidden until backend and first frame are ready");
+    }
+}
+
+/// Returns the deferred stand-in `HWND` (non-zero) if registered and still live.
+pub fn deferred_window_hwnd() -> usize {
+    DEFERRED_HWND.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// True while the stand-in window is registered and has not been revealed yet.
+pub fn is_window_deferred() -> bool {
+    defer_window_enabled()
+        && DEFERRED_HWND.load(std::sync::atomic::Ordering::Acquire) != 0
+        && !WINDOW_REVEALED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Records that the title called `ShowWindow` on its window while deferred.
+/// Spawns a 12-second safety fallback so the window can never remain hidden
+/// indefinitely if the title stalls before presenting.
+#[cfg(windows)]
+pub fn mark_window_show_requested() {
+    if !SHOW_REQUESTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let _ = std::thread::Builder::new().name("winmac-window-reveal-guard".into()).spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(12));
+            if is_window_deferred() {
+                reveal_deferred_window("safety timeout (12 s)");
+            }
+        });
+    }
+}
+
+#[cfg(not(windows))]
+pub fn mark_window_show_requested() {}
+
+/// Reveals the deferred stand-in window and brings it to the foreground.
+#[cfg(windows)]
+pub fn reveal_deferred_window(reason: &str) {
+    let raw = DEFERRED_HWND.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 || WINDOW_REVEALED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let hwnd = windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void);
+    // SAFETY: `hwnd` is our own stand-in window created by `winmac-hle::modules::lifecycle`.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+        );
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+    }
+    tracing::info!(reason, "winmac_metal: window revealed (WINMAC_DEFER_WINDOW)");
+    eprintln!("WINMAC_BOOT_STAGE window_open");
+}
+
+/// Eagerly initializes the Metal backend (bridge, device, parallel pipeline
+/// cache shards, Metal 4 queue, MSC worker pool, MetalFX scaler) BEFORE the
+/// title's entry point runs and creates any window.
+#[cfg(windows)]
+pub fn prepare_backend_eagerly() -> bool {
+    if !metal::on() {
+        return false;
+    }
+    eprintln!("WINMAC_BOOT_STAGE backend_start");
+    tracing::info!("WINMAC_BOOT_STAGE backend_start: initializing Metal backend before opening game window");
+    let ok = metal::metal().is_some();
+    if ok {
+        eprintln!("WINMAC_BOOT_STAGE backend_ready");
+        tracing::info!("WINMAC_BOOT_STAGE backend_ready: Metal backend and pipeline cache ready");
+    } else {
+        eprintln!("WINMAC_BOOT_STAGE backend_failed");
+    }
+    ok
+}
+
 #[cfg(test)]
 mod read_file_tests {
     #[test]

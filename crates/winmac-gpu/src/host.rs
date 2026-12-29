@@ -7001,6 +7001,14 @@ impl Host {
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
 pub(crate) fn title_window() -> Option<HWND> {
+    let deferred = crate::deferred_window_hwnd();
+    if deferred != 0 {
+        let hwnd = HWND(deferred as *mut std::ffi::c_void);
+        // SAFETY: checks whether our registered stand-in window is still live.
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() } {
+            return Some(hwnd);
+        }
+    }
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.

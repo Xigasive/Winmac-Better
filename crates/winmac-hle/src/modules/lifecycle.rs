@@ -423,11 +423,13 @@ fn make_stand_in(
             ..std::mem::zeroed()
         };
         wm::RegisterClassExW(&class);
+        let defer = winmac_gpu::defer_window_enabled();
+        let create_style = if defer { style & !wm::WS_VISIBLE } else { style };
         let window = wm::CreateWindowExW(
             ex_style,
             CLASS,
             title.as_ptr(),
-            style,
+            create_style,
             x,
             y,
             width,
@@ -437,6 +439,9 @@ fn make_stand_in(
             instance,
             std::ptr::null(),
         );
+        if !window.is_null() && defer {
+            winmac_gpu::register_deferred_window(window as usize);
+        }
         if !window.is_null() && icon != 0 {
             for kind in [wm::ICON_BIG, wm::ICON_SMALL] {
                 wm::SendMessageW(window, wm::WM_SETICON, kind as usize, icon as isize);
@@ -500,6 +505,13 @@ fn stand_in_of(hwnd: HWND) -> HWND {
 pub extern "system" fn ShowWindow(hwnd: HWND, command: i32) -> i32 {
     let window = stand_in_of(hwnd);
     let target = if window.is_null() { hwnd } else { window };
+    if command != wm::SW_HIDE
+        && winmac_gpu::is_window_deferred()
+        && target as usize == winmac_gpu::deferred_window_hwnd()
+    {
+        winmac_gpu::mark_window_show_requested();
+        return 0;
+    }
     // SAFETY: the title's window, or our stand-in for it, whose thread
     // always reads its messages, so this never waits long.
     unsafe { wm::ShowWindow(target, command) }

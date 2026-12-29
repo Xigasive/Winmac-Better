@@ -288,13 +288,33 @@ struct PlayPage: View {
             }
             .frame(height: 8)
 
-            // 5-stage visual process pipeline
-            FlowLayout(spacing: 12, lineSpacing: 6) {
-                launchStepPill("1. Wine", done: lp.fraction >= 0.25, active: lp.fraction > 0 && lp.fraction < 0.25)
-                launchStepPill("2. Shaders", done: lp.fraction >= 0.58, active: lp.fraction >= 0.25 && lp.fraction < 0.58)
-                launchStepPill("3. Mods", done: lp.fraction >= 0.72, active: lp.fraction >= 0.58 && lp.fraction < 0.72)
-                launchStepPill("4. Metal GPU", done: lp.fraction >= 0.88, active: lp.fraction >= 0.72 && lp.fraction < 0.88)
-                launchStepPill("5. In Game", done: lp.isLive, active: lp.fraction >= 0.88 && !lp.isLive)
+            // 7-stage real-time visual sub-step pipeline (tracks actual backend + deferred window sequence)
+            FlowLayout(spacing: 8, lineSpacing: 6) {
+                ForEach(lp.steps) { item in
+                    launchStepPill(
+                        item.step.shortTitle,
+                        meta: item.meta,
+                        done: item.state == .done,
+                        active: item.state == .active
+                    )
+                }
+            }
+
+            if !lp.isLive && !lp.windowRevealed && !s.stopping {
+                HStack(spacing: 7) {
+                    Image(systemName: lp.backendReady ? "macwindow.badge.plus" : "cpu")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(mint)
+                    Text(lp.backendReady
+                         ? "Backend ready — game window will open automatically as soon as the first frame renders."
+                         : "Preparing Metal 4 backend & pipeline cache first — game window opens automatically when ready.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(mint.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
 
             // Live mini process log so the user sees what the app is doing in real time
@@ -306,7 +326,11 @@ struct PlayPage: View {
                             .foregroundStyle(mint.opacity(0.85))
                         Spacer()
                         if let fps = lp.liveFps {
-                            Text(String(format: "%.1f FPS", fps) + (lp.liveGpuMs.map { String(format: " · GPU %.1f ms", $0) } ?? ""))
+                            Text(
+                                String(format: "%.1f FPS", fps)
+                                + (lp.liveGpuMs.map { String(format: " · GPU %.1f ms", $0) } ?? "")
+                                + (lp.liveRamGiB.map { String(format: " · %.1f GiB", $0) } ?? "")
+                            )
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .foregroundStyle(steamGreenTop)
                         }
@@ -330,7 +354,7 @@ struct PlayPage: View {
         .overlay(shape.strokeBorder((s.stopping ? warning : lp.isLive ? steamGreenTop : mint).opacity(0.35), lineWidth: 1))
     }
 
-    private func launchStepPill(_ label: String, done: Bool, active: Bool = false) -> some View {
+    private func launchStepPill(_ label: String, meta: String = "", done: Bool, active: Bool = false) -> some View {
         HStack(spacing: 5) {
             if active {
                 ProgressView().controlSize(.mini).scaleEffect(0.75)
@@ -342,9 +366,17 @@ struct PlayPage: View {
             Text(label)
                 .font(.caption2.weight(done || active ? .semibold : .regular))
                 .foregroundStyle(active ? mint : done ? .white : .secondary)
+            if !meta.isEmpty {
+                Text(meta)
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(active ? .white : done ? steamGreenTop.opacity(0.9) : .secondary)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Color.black.opacity(0.26), in: Capsule())
+            }
         }
-        .padding(.horizontal, 8).padding(.vertical, 3)
-        .background((active ? mint.opacity(0.14) : done ? steamGreenTop.opacity(0.12) : Color.white.opacity(0.04)), in: Capsule())
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background((active ? mint.opacity(0.16) : done ? steamGreenTop.opacity(0.12) : Color.white.opacity(0.04)), in: Capsule())
+        .overlay(Capsule().strokeBorder(active ? mint.opacity(0.40) : Color.clear, lineWidth: 0.8))
     }
 
     private var statusStrip: some View {
