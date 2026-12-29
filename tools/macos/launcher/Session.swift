@@ -189,6 +189,10 @@ final class Session: ObservableObject {
             exit(EXIT_FAILURE)
         }
         settings = profile.restore(defaults.data(forKey: profile.key))
+        // Heal stale WINMAC_PREBUILT=0 saved by earlier presets when a ready-built engine is installed.
+        if EngineInfo.installed(root: root) != nil && settings.extra["WINMAC_PREBUILT"] == "0" {
+            settings.extra.removeValue(forKey: "WINMAC_PREBUILT")
+        }
         // Bring the Wine prefixes' saves and controls into the saves folder before the Controls page reads them.
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
@@ -649,7 +653,13 @@ final class Session: ObservableObject {
                     }
                     self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
                     if !setup { self.recordSessionReportIfEnabled(from: file) }
-                    if proc.terminationStatus != 0 { self.error = "WinMac stopped. See Log for details.\n\n" + String(self.output.suffix(450)) }
+                    if proc.terminationStatus != 0 {
+                        let tail = self.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? ((try? String(contentsOf: file, encoding: .utf8)) ?? "")
+                            : self.output
+                        let snippet = tail.split(whereSeparator: \.isNewline).suffix(8).joined(separator: "\n")
+                        self.error = "WinMac stopped (exit code \(proc.terminationStatus)). Open Log for full details.\n\n" + String(snippet.suffix(600))
+                    }
                 }
             }
             try p.run()

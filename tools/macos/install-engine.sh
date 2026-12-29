@@ -72,7 +72,7 @@ trap 'exit 129' HUP
 step 2 "Downloading the engine"
 if [ -z "$archive" ]; then
     name=WinMac-engine-v$version.tar.xz
-    base=${WINMAC_ENGINE_URL:-https://github.com/sahib453/WinMac/releases/download/v$version}
+    base=${WINMAC_ENGINE_URL:-https://github.com/Xigasive/Winmac-Better/releases/download/Winmac-Better.V.0.1}
     cache=$HOME/Library/Caches/WinMac
     archive=$cache/$name
     mkdir -p "$cache"

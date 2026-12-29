@@ -162,10 +162,8 @@ struct SettingsPage: View {
 
                     // Upscaler: M1–M4 favor MetalFX temporal (lower GPU cost); M5 can use FSR 4 if installed.
                     if fam >= 10 && s.fsrInstalled {
-                        switches["WINMAC_FSR4"] = "1"
-                        switches["WINMAC_FIDELITYFX_METALFX"] = nil
+                        switches["WINMAC_FIDELITYFX_METALFX"] = "fsr4-lite"
                     } else {
-                        switches["WINMAC_FSR4"] = "0"
                         switches["WINMAC_FIDELITYFX_METALFX"] = "temporal"
                     }
 
@@ -187,7 +185,6 @@ struct SettingsPage: View {
                     // Memory & resolution tier by installed RAM + GPU family (M1–M5).
                     if ram <= 16 {
                         switches["WINMAC_SET"] = "16gb"
-                        switches["WINMAC_PREBUILT"] = "0"
                         switches["WINMAC_FILE_CACHE_LEAN"] = "1"
                         switches["WINMAC_METAL_GOVERNOR"] = "1"
                         switches["WINMAC_METAL_GOVERNOR_GB"] = nil
@@ -243,7 +240,7 @@ struct SettingsPage: View {
                     if Settings.arm64Supported && s.arm64Installed && s.arm64CrossArch {
                         switches[wineRuntime.id] = "arm64-crossarch"
                     }
-                    applyTune("Auto-Optimize (\(chipLabel), \(ram) GB)", switches, enableLog: true)
+                    applyTune("Auto-Optimize (\(chipLabel), \(ram) GB)", switches, enableLog: true, clearLowRamExtras: true)
                 }
 
                 presetCard(
@@ -255,7 +252,6 @@ struct SettingsPage: View {
                 ) {
                     var switches: [String: String?] = [
                         "WINMAC_SET": "16gb",
-                        "WINMAC_PREBUILT": "0",
                         "WINMAC_FILE_CACHE_LEAN": "1",
                         "WINMAC_MIMALLOC_FAST_PURGE": "1",
                         "WINMAC_INPUT_CMD_GUARD": "1",
@@ -277,7 +273,6 @@ struct SettingsPage: View {
                         "WINMAC_KEPT_MIPS_MB": "320",
                         "WINMAC_ELASTIC_CUT_MB": "512",
                         "WINMAC_FIDELITYFX_METALFX": "temporal",
-                        "WINMAC_FSR4": "0",
                         "WINMAC_LOW_LATENCY": "balanced",
                         "WINMAC_STEER_RAMP": "0",
                         "RAYS": "0",
@@ -297,7 +292,7 @@ struct SettingsPage: View {
                         switches["WINMAC_METALFX_FG_OWN"] = fam >= 9 ? "1" : "0"
                         switches["WINMAC_METALFX_FG_ALONE"] = fam >= 9 ? "1" : "0"
                     }
-                    applyTune("16 GB Low-RAM Smooth (M1–M5)", switches, enableLog: true)
+                    applyTune("16 GB Low-RAM Smooth (M1–M5)", switches, enableLog: true, clearLowRamExtras: true)
                 }
 
                 presetCard(
@@ -332,7 +327,6 @@ struct SettingsPage: View {
                         "WINMAC_OUTPUT": ram <= 16 ? "1280x720" : "1920x1080",
                         "WINMAC_UPSCALER_MODE": nil,
                         "WINMAC_FIDELITYFX_METALFX": "temporal",
-                        "WINMAC_FSR4": "0",
                         "WINMAC_METAL_RETINA": "0",
                         "WINMAC_FRAME_RATE": "60",
                         "WINMAC_LOW_LATENCY": "balanced",
@@ -376,7 +370,6 @@ struct SettingsPage: View {
                     }
                     if ram <= 16 {
                         switches["WINMAC_SET"] = "16gb"
-                        switches["WINMAC_PREBUILT"] = "0"
                         switches["WINMAC_FILE_CACHE_LEAN"] = "1"
                         switches["WINMAC_MIMALLOC_FAST_PURGE"] = "1"
                         switches["WINMAC_METAL_GOVERNOR"] = "1"
@@ -393,7 +386,7 @@ struct SettingsPage: View {
                     if Settings.arm64Supported && s.arm64Installed && s.arm64CrossArch {
                         switches[wineRuntime.id] = "arm64-crossarch"
                     }
-                    applyTune("Smooth 30+ FPS · Enhanced Ambient (M3/M4)", switches, enableLog: true)
+                    applyTune("Smooth 30+ FPS · Enhanced Ambient (M3/M4)", switches, enableLog: true, clearLowRamExtras: true)
                 }
 
                 presetCard(
@@ -408,7 +401,6 @@ struct SettingsPage: View {
                         "WINMAC_OUTPUT": ram <= 16 ? "1280x720" : "1920x1080",
                         "WINMAC_UPSCALER_MODE": nil,
                         "WINMAC_FIDELITYFX_METALFX": "temporal",
-                        "WINMAC_FSR4": "0",
                         "WINMAC_METAL_RETINA": "0",
                         "WINMAC_LOW_LATENCY": "balanced",
                         "WINMAC_ANTI_LAG": "1",
@@ -453,7 +445,6 @@ struct SettingsPage: View {
                     }
                     if ram <= 16 {
                         switches["WINMAC_SET"] = "16gb"
-                        switches["WINMAC_PREBUILT"] = "0"
                         switches["WINMAC_FILE_CACHE_LEAN"] = "1"
                         switches["WINMAC_MIMALLOC_FAST_PURGE"] = "1"
                         switches["WINMAC_METAL_GOVERNOR"] = "1"
@@ -470,7 +461,7 @@ struct SettingsPage: View {
                     if Settings.arm64Supported && s.arm64Installed && s.arm64CrossArch {
                         switches[wineRuntime.id] = "arm64-crossarch"
                     }
-                    applyTune("RT Lite Lossless Boost (M3/M4)", switches, enableLog: true)
+                    applyTune("RT Lite Lossless Boost (M3/M4)", switches, enableLog: true, clearLowRamExtras: true)
                 }
 
                 presetCard(
@@ -594,12 +585,22 @@ struct SettingsPage: View {
     }
 
     private static let lowRamExtraKeys = [
-        "WINMAC_PREBUILT", "WINMAC_FILE_CACHE_LEAN", "WINMAC_METAL_GOVERNOR_GB", "WINMAC_METAL_ASYNC_REAP", "WINMAC_METAL_EVICT_IDLE_WRAPS",
+        "WINMAC_PREBUILT", "WINMAC_FSR4", "WINMAC_FRAME_RATE",
+        "WINMAC_FILE_CACHE_LEAN", "WINMAC_MIMALLOC_FAST_PURGE", "WINMAC_INPUT_CMD_GUARD", "WINMAC_ANTI_LAG", "WINMAC_INPUT_FRESH", "WINMAC_NO_YIELD_TO_ZERO",
+        "WINMAC_METAL_GOVERNOR_GB", "WINMAC_METAL_ASYNC_REAP", "WINMAC_METAL_EVICT_IDLE_WRAPS",
         "WINMAC_METAL_ALIAS_LAZY", "WINMAC_METAL_TEX_HEAP_CACHE", "WINMAC_DIRECT_TEXTURES", "WINMAC_METAL_BUF_HEAP_MB", "WINMAC_METAL_RELEASE_BATCH",
         "WINMAC_IDLE_TEXTURE_MEMORY", "WINMAC_UPLOAD_ASSIST", "WINMAC_UPLOAD_ASSIST_UNTRIED", "WINMAC_DSTORAGE_STORE",
         "WINMAC_KEPT_MIPS_HEADROOM", "WINMAC_NATIVE_ATOMICS",
-        "WINMAC_STREAM_BUDGET", "WINMAC_MAPDATA_BUDGET", "WINMAC_AMBIENT", "WINMAC_METAL_AMBIENT_FAST_TRIG",
-        "WINMAC_METALFX_FG", "WINMAC_LOW_LATENCY", "WINMAC_STEER_RAMP", "WINMAC_DEPTH_OF_FIELD", "WINMAC_HEAT_HAZE",
+        "WINMAC_STREAM_BUDGET", "WINMAC_MAPDATA_BUDGET",
+        "WINMAC_AMBIENT", "WINMAC_AMBIENT_NOISE_MOVES", "WINMAC_METAL_AMBIENT_SMOOTH", "WINMAC_METAL_AMBIENT_BH", "WINMAC_METAL_AMBIENT_HOLD_EARLY", "WINMAC_METAL_AMBIENT_FAST_TRIG",
+        "WINMAC_METALFX_FG", "WINMAC_METALFX_FG_OWN", "WINMAC_METALFX_FG_ALONE", "WINMAC_METALFX_FG_PROJECT", "WINMAC_METALFX_FG_SETTLE",
+        "WINMAC_METAL_RT_ASIDE", "WINMAC_METAL_EVENT_RELAY", "WINMAC_METAL_RT_LANE", "WINMAC_METAL_FRAME_OVERLAP",
+        "WINMAC_METAL_RT_TOP_REFIT", "WINMAC_METAL_RT_TOP_REFIT_NEW", "WINMAC_METAL_RT_STREAM_OPT", "WINMAC_METAL_RT_TOP_ONCE",
+        "WINMAC_METAL_TILE_KINDS", "WINMAC_WIRE_OVERLAY_STEADY_2X2", "WINMAC_METAL_FAST_RGB9E5", "WINMAC_MTL4_EARLY_COMMIT",
+        "WINMAC_OWN_LIGHTS", "WINMAC_SHADER_BITS", "WINMAC_CUBE_DIRECT", "WINMAC_TYPED_ONE", "WINMAC_SLOT_NULLS",
+        "WINMAC_NO_LOOP_DISCARD", "WINMAC_COUNTED_LOOPS", "WINMAC_JOIN_READS", "WINMAC_MEET_TOGETHER", "WINMAC_SHADER_CLEAN_PASSES",
+        "WINMAC_FENCE_SLEEP", "WINMAC_VIEW_QUICK", "WINMAC_MAP_FOLD", "WINMAC_READ_AHEAD_OFF",
+        "WINMAC_LOW_LATENCY", "WINMAC_STEER_RAMP", "WINMAC_DEPTH_OF_FIELD", "WINMAC_HEAT_HAZE",
         "WINMAC_DSTORAGE_MEMCACHE_MB", "WINMAC_DSTORAGE_MEMCACHE_ZLIB", "WINMAC_DSTORAGE_MEMCACHE_ZLIB_MB", "WINMAC_KEPT_MIPS_MB", "WINMAC_ELASTIC_CUT_MB", "WINMAC_RELEASE_COPIES",
     ]
 

@@ -151,7 +151,9 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
 else
     BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
     # A checkout updated without setup.sh leaves an old bridge, which winmac refuses (ABI mismatch): build it again.
+    # Skip automatic rebuild when running a ready-built engine (target/engine/engine.json), where no mingw/dev tools exist.
     if [ "$BRIDGE_DIR" = metal ] && [ "$WINMAC_GPU" = metal ] && [ -z "${WINMAC_METAL_DLL+x}" ] &&
+       ! { [ "${WINMAC_PREBUILT:-1}" != 0 ] && [ -f "$REPO/target/engine/engine.json" ]; } &&
        fsr_stale "$REPO/target/metal/x86_64-windows/winmac_metal.dll" "$REPO/target/metal/x86_64-unix/winmac_metal.so"; then
         sh "$REPO/tools/macos/metal-bridge.sh" "$REPO/target/metal" \
             "$(command -v x86_64-w64-mingw32-gcc || echo /opt/homebrew/bin/x86_64-w64-mingw32-gcc)" || exit 1
