@@ -58,13 +58,33 @@ by aqu1nex, Nerr, zeldapkmn, MarkPorohnja, PoolBoyVI and freyandere.
 The list of settings of the PS5 Pro look (crates/winmac-hle/src/pro_look.rs)
 is adapted from skuzadev's.
 
-Contains parts of HybridMac by bobaknabe,
-https://github.com/TheHandsomeShr3k/HybridMac
-(adapted, December 2026, under GPL-3.0-or-later; see LICENSE). Additional
-terms for those parts (section 7): keep the author line above, in this
-NOTICE; do not misrepresent where the parts come from, and a changed version
-says that it was changed; the names above may not be used to advertise this
-program or to suggest that it comes from them.
+Adapted code
+------------
+- In crates/winmac-shader/src/emit/bitcode/opt/:
+    first_lane.rs
+    join_reads.rs
+    lazy_mat_sink.rs
+    light_descalar.rs
+    loop_stop.rs
+    meet_together.rs
+    remat_cheap.rs
+    remat_ro.rs
+    tgsm_spill.rs
+    typed_fuse.rs
+  and in crates/winmac-gpu/src/:
+    metal/rt/rt_stream.rs
+    metal/rt/rt_top.rs
+    descriptor/spans.rs
+    map_fold.rs
+  adapted from HybridMac (GPL-3.0-or-later), Copyright (C) 2026 bobaknabe, and
+  changed for WinMac in December 2026. Under that project's additional term
+  (GPL version 3, section 7 b):
+    Contains parts of HybridMac by bobaknabe,
+    https://github.com/TheHandsomeShr3k/HybridMac
+  Additional terms for those parts (section 7): keep the author line above, in
+  this NOTICE; do not misrepresent where the parts come from, and a changed
+  version says that it was changed; the names above may not be used to advertise
+  this program or to suggest that it comes from them.
 
 Included third-party material
 -----------------------------
