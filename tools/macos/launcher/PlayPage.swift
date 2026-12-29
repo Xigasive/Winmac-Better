@@ -10,6 +10,7 @@ struct PlayPage: View {
     @State private var hdrAdvice = false
     @State private var hdrScreen = false
     @State private var advice = false
+    @State private var preparePrompt = false
     @State private var kept: String?
     @State private var apps: [OpenApp] = []
     @State private var showApps = false
@@ -50,8 +51,15 @@ struct PlayPage: View {
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in count() }
         .alert("Before the first start", isPresented: $advice) {
             Button("Cancel", role: .cancel) {}
-            Button("Start game") { adviceSeen = true; s.start() }
+            Button("Prepare & Play") { adviceSeen = true; s.start(prewarmMode: "full") }
         } message: { Text(shaderAdvice) }
+        .alert("Prepare Pipelines Before Play", isPresented: $preparePrompt) {
+            Button("Prepare & Play") { s.start(prewarmMode: "full") }
+            Button("Skip & Play Now") { s.start() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("WinMac prepares Metal shader pipelines before every launch so the game runs smoother with fewer stutters and steadier FPS.\n\nAlready-cached pipelines are skipped automatically — only missing or updated ones are built before the game opens.")
+        }
         .sheet(isPresented: $showApps) { OpenAppsSheet(apps: apps) { Task { await look() } } }
     }
 
@@ -75,8 +83,9 @@ struct PlayPage: View {
         else if s.settings.exe.isEmpty { s.choose("exe") }
         else if let issue = s.settings.problem(root: root) { s.error = issue }
         else if wantsHDR { hdrAdvice = true }
-        else if adviceSeen { s.start() }
-        else { advice = true }
+        else if !adviceSeen { advice = true }
+        else if s.settings.chosen("WINMAC_PREWARM") == "0" { s.start() }
+        else { preparePrompt = true }
     }
 
     /// HDR is offered until the player has answered, or has chosen about HDR in Settings or in the game.
@@ -454,6 +463,9 @@ struct PlayPage: View {
                 }
                 if !s.settings.dstorageStoreDir.isEmpty {
                     Tag("Fast SSD Cache", color: steamGreenTop)
+                }
+                if s.settings.chosen("WINMAC_PREWARM") != "0" {
+                    Tag("Pre-Pipeline On", color: mint)
                 }
                 if s.settings.modsEnabled {
                     let count = s.modSnapshot.activeCount

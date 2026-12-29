@@ -127,6 +127,10 @@ struct LaunchProgress: Equatable {
                 if fraction < 0.25 { fraction = 0.25 }
                 stage = "Launching Wine runtime…"
                 detail = line.contains("lighting:") ? line : "Runtime ready, starting pre-flight"
+            } else if line.contains("Metal pipeline preparation log:") || line.contains("WINMAC_STAGE pipelines") {
+                if fraction < 0.34 { fraction = 0.34 }
+                stage = "Preparing Metal pipelines…"
+                detail = "Pre-building pipelines before play so the game runs smoother"
             } else if line.contains("Shader preparation log:") || line.contains("shader cache dir=") {
                 if fraction < 0.36 { fraction = 0.36 }
                 stage = "Preparing shaders…"
