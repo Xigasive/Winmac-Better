@@ -149,7 +149,7 @@ struct PlayPage: View {
             }
 
             if on, let latest {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 10)], spacing: 10) {
                     let fpsDelta = prev.map { latest.avgFps - $0.avgFps }
                     compareMetric(
                         title: "Average FPS",
@@ -358,7 +358,7 @@ struct PlayPage: View {
             ? (modSnap.exists ? "\(modSnap.activeCount) active" + (s.modPacks.isEmpty ? "" : " · \(s.modPacks.count) folders") : "Folder missing")
             : "Off"
 
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 14) {
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 14)], spacing: 14) {
             statusTile(icon: "cpu.fill", title: "Runtime & Output",
                        value: "\(runtimeName) · \(outSize)",
                        accent: mint) { open(.settings) }
@@ -377,50 +377,61 @@ struct PlayPage: View {
         let fg3 = !fgOff && s.settings.chosen("WINMAC_METALFX_FG_FACTOR") == "3"
         let currentMode = fgOff ? "off" : (fg3 ? "3" : "2")
 
-        return Panel(spacing: 8) {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill((fgOff ? Color.secondary : (fg3 ? warning : mint)).opacity(0.16))
-                        .frame(width: 34, height: 34)
-                    Image(systemName: fg3 ? "sparkles.rectangle.stack.fill" : "film.stack.fill")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(fgOff ? .secondary : (fg3 ? warning : mint))
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text("Frame Generation").font(.headline)
-                        Tag(fgOff ? "Off" : (fg3 ? "3x Experimental" : "2x"), color: fgOff ? .secondary : (fg3 ? warning : mint))
-                    }
-                    if let blocked {
-                        Text(blocked).font(.caption).foregroundStyle(warning).wraps()
-                    } else if fg3 {
-                        Text("Makes 2 frames between every 2 real ones (e.g. 30 → 90 fps). Measured on M5 Pro only (untested on M1–M4); best on 120 Hz+ displays; adds ~10 ms latency. Automatically enables FG project + settle.")
-                            .font(.caption).foregroundStyle(.secondary).wraps()
-                    } else if fgOff {
-                        Text("Off — lowest input latency, shows only rendered frames.")
-                            .font(.caption).foregroundStyle(.secondary).wraps()
-                    } else {
-                        Text("2x — adds 1 generated frame between every 2 real ones (default). Switch to 3x to test triple-frame interpolation on Metal 4.")
-                            .font(.caption).foregroundStyle(.secondary).wraps()
-                    }
-                }
-                Spacer(minLength: 8)
+        let fgInfo = HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill((fgOff ? Color.secondary : (fg3 ? warning : mint)).opacity(0.16))
+                    .frame(width: 34, height: 34)
+                Image(systemName: fg3 ? "sparkles.rectangle.stack.fill" : "film.stack.fill")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(fgOff ? .secondary : (fg3 ? warning : mint))
+            }
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Button("Off") {
-                        s.settings.choose("WINMAC_METALFX_FG", "0")
-                        s.settings.choose("WINMAC_METALFX_FG_FACTOR", nil)
-                    }.buttonStyle(QuickChip(active: currentMode == "off"))
-                    Button("2x") {
-                        s.settings.choose("WINMAC_METALFX_FG", "1")
-                        s.settings.choose("WINMAC_METALFX_FG_FACTOR", nil)
-                    }.buttonStyle(QuickChip(active: currentMode == "2"))
-                    Button("3x") {
-                        s.settings.choose("WINMAC_METALFX_FG", "1")
-                        s.settings.choose("WINMAC_METALFX_FG_FACTOR", "3")
-                    }.buttonStyle(QuickChip(active: currentMode == "3"))
+                    Text("Frame Generation").font(.headline)
+                    Tag(fgOff ? "Off" : (fg3 ? "3x Experimental" : "2x"), color: fgOff ? .secondary : (fg3 ? warning : mint))
                 }
-                .disabled(s.running || blocked != nil)
+                if let blocked {
+                    Text(blocked).font(.caption).foregroundStyle(warning).wraps()
+                } else if fg3 {
+                    Text("Makes 2 frames between every 2 real ones (e.g. 30 → 90 fps). Measured on M5 Pro only (untested on M1–M4); best on 120 Hz+ displays; adds ~10 ms latency. Automatically enables FG project + settle.")
+                        .font(.caption).foregroundStyle(.secondary).wraps()
+                } else if fgOff {
+                    Text("Off — lowest input latency, shows only rendered frames.")
+                        .font(.caption).foregroundStyle(.secondary).wraps()
+                } else {
+                    Text("2x — adds 1 generated frame between every 2 real ones (default). Switch to 3x to test triple-frame interpolation on Metal 4.")
+                        .font(.caption).foregroundStyle(.secondary).wraps()
+                }
+            }
+        }
+        let fgButtons = HStack(spacing: 6) {
+            Button("Off") {
+                s.settings.choose("WINMAC_METALFX_FG", "0")
+                s.settings.choose("WINMAC_METALFX_FG_FACTOR", nil)
+            }.buttonStyle(QuickChip(active: currentMode == "off"))
+            Button("2x") {
+                s.settings.choose("WINMAC_METALFX_FG", "1")
+                s.settings.choose("WINMAC_METALFX_FG_FACTOR", nil)
+            }.buttonStyle(QuickChip(active: currentMode == "2"))
+            Button("3x") {
+                s.settings.choose("WINMAC_METALFX_FG", "1")
+                s.settings.choose("WINMAC_METALFX_FG_FACTOR", "3")
+            }.buttonStyle(QuickChip(active: currentMode == "3"))
+        }
+        .disabled(s.running || blocked != nil)
+
+        return Panel(spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    fgInfo
+                    Spacer(minLength: 8)
+                    fgButtons
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    fgInfo
+                    fgButtons
+                }
             }
         }
     }
@@ -533,7 +544,7 @@ struct PlayPage: View {
                 Button("Fine-tune in Settings →") { open(.settings) }.buttonStyle(.link)
             }
             if current == nil { ownCard(own) }
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 14)], spacing: 14) {
                 ForEach(Goal.all) { goal in
                     let on = goal == current
                     let small = ram < goal.minGB
@@ -702,6 +713,6 @@ private struct OpenAppsSheet: View {
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
-        }.padding(22).frame(width: 440)
+        }.padding(22).frame(minWidth: 340, idealWidth: 440, maxWidth: 500)
     }
 }

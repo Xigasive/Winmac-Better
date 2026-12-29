@@ -216,31 +216,48 @@ struct SidePanel<Main: View, Side: View>: View {
     var body: some View {
         GeometryReader { geo in
             let canFitSide = geo.size.width >= 760
-            let drawerWidth = min(width, max(250, geo.size.width * 0.31))
-            HStack(spacing: 0) {
-                main().frame(maxWidth: .infinity, maxHeight: .infinity)
-                if shown && canFitSide {
-                    Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1)
-                    VStack(spacing: 0) {
-                        HStack {
-                            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-                            Spacer()
-                            Button { shown = false } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption.weight(.bold))
-                                    .padding(6)
-                                    .background(Color.white.opacity(0.08), in: Circle())
-                            }
-                            .buttonStyle(.plain).help("Hide").accessibilityLabel("Hide \(title)")
-                        }.padding(.horizontal, 18).padding(.vertical, 12)
-                        Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-                        side().frame(maxWidth: .infinity, maxHeight: .infinity)
+            let drawerWidth = min(width, max(240, geo.size.width * (canFitSide ? 0.31 : 0.78)))
+            ZStack(alignment: .trailing) {
+                HStack(spacing: 0) {
+                    main().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if shown && canFitSide {
+                        Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1)
+                        drawerContent.frame(width: drawerWidth)
                     }
-                    .frame(width: drawerWidth)
-                    .background(steamSidebar.opacity(0.95))
+                }
+                if shown && !canFitSide {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                        .onTapGesture { shown = false }
+                    drawerContent
+                        .frame(width: drawerWidth)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.45), radius: 20, x: -6, y: 0)
+                        .padding(10)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
         }
+    }
+
+    private var drawerContent: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button { shown = false } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .padding(6)
+                        .background(Color.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain).help("Hide").accessibilityLabel("Hide \(title)")
+            }.padding(.horizontal, 18).padding(.vertical, 12)
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+            side().frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(steamSidebar.opacity(0.97))
     }
 }
 

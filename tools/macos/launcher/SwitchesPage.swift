@@ -201,20 +201,32 @@ private struct SwitchRow: View {
     let wide: Bool
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(info.name).fontWeight(.medium)
-                Text(info.key).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                if let reason = s.settings.blocked(info.key) { Text(reason).font(.caption).foregroundStyle(warning).wraps() }
-                if let f10 { Text("F10 in the game says \(f10.chosen), and that is used").font(.caption).foregroundStyle(warning).wraps() }
-            }
-            Spacer(minLength: 8)
+        let meta = VStack(alignment: .leading, spacing: 2) {
+            Text(info.name).fontWeight(.medium)
+            Text(info.key).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            if let reason = s.settings.blocked(info.key) { Text(reason).font(.caption).foregroundStyle(warning).wraps() }
+            if let f10 { Text("F10 in the game says \(f10.chosen), and that is used").font(.caption).foregroundStyle(warning).wraps() }
+        }
+        let controls = HStack(spacing: 10) {
             if wide {
                 if info.status == .experiment { Tag("Experiment", color: warning) }
-                Text(chips).font(.callout).foregroundStyle(.secondary).frame(width: 128, alignment: .leading)
+                Text(chips).font(.callout).foregroundStyle(.secondary).frame(minWidth: 96, maxWidth: 132, alignment: .leading)
                     .help("The chips it was tested on")
             }
-            SwitchControl(s: s, info: info).frame(width: 170, alignment: .trailing)
+            SwitchControl(s: s, info: info).frame(minWidth: 130, maxWidth: 175, alignment: .trailing)
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                meta.frame(minWidth: 220, maxWidth: .infinity, alignment: .leading)
+                controls
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                meta
+                HStack {
+                    Spacer(minLength: 0)
+                    controls
+                }
+            }
         }.padding(.vertical, 4)
     }
 

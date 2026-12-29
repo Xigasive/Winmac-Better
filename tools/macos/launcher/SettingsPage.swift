@@ -270,8 +270,8 @@ struct SettingsPage: View {
                 }
             }
 
-            // Balanced 2x2 universal preset cards for Apple Silicon M1–M5 Macs
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+            // Responsive adaptive preset cards for Apple Silicon M1–M5 Macs (2 cols on normal/wide, 1 col on narrow)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 12)], spacing: 12) {
                 let chipLabel = MacHardware.chipName.isEmpty ? "Apple Silicon" : MacHardware.chipName
                 let fam = MacHardware.familyNumber ?? 9
                 let ram = MacHardware.ramGB
@@ -1026,25 +1026,49 @@ struct OptionRow: View {
     var body: some View {
         let reason = s.settings.inactiveReason(option.id)
         let modified = s.settings.values[option.id] != nil
-        HStack(spacing: 10) {
-            if select != nil {
-                Capsule()
-                    .fill(modified ? mint : Color.clear)
-                    .frame(width: 3, height: 24)
-            }
-            // Only the words choose the row. A gesture around the menu and the button could take their clicks.
+        let labelView: AnyView = {
             if let select {
-                Button(action: select) { words(reason).contentShape(Rectangle()) }.buttonStyle(.plain)
-                    .accessibilityHint("Explains this option")
-            } else { words(reason) }
+                return AnyView(
+                    Button(action: select) { words(reason).contentShape(Rectangle()) }.buttonStyle(.plain)
+                        .accessibilityHint("Explains this option")
+                )
+            }
+            return AnyView(words(reason))
+        }()
+        let trailingControls = HStack(spacing: 8) {
             if modified {
                 Button { set(nil) } label: { Image(systemName: "arrow.uturn.backward") }
                     .buttonStyle(.borderless).help("Back to the default")
                     .accessibilityLabel("Set \(option.name) back to its default")
             }
-            OptionPicker(s: s, option: option) { select?() }.frame(width: 204, alignment: .trailing).disabled(reason != nil)
+            OptionPicker(s: s, option: option) { select?() }.frame(minWidth: 160, maxWidth: 210, alignment: .trailing).disabled(reason != nil)
         }
-        .padding(.horizontal, 16).frame(minHeight: 52)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                if select != nil {
+                    Capsule()
+                        .fill(modified ? mint : Color.clear)
+                        .frame(width: 3, height: 24)
+                }
+                labelView.frame(minWidth: 240, maxWidth: .infinity, alignment: .leading)
+                trailingControls
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    if select != nil {
+                        Capsule()
+                            .fill(modified ? mint : Color.clear)
+                            .frame(width: 3, height: 20)
+                    }
+                    labelView
+                }
+                HStack {
+                    Spacer(minLength: 0)
+                    trailingControls
+                }
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8).frame(minHeight: 52)
         .background(selected ? mint.opacity(0.13) : .clear)
         .help(option.id)
     }

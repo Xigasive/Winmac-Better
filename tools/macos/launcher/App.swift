@@ -11,7 +11,7 @@ struct WinMacApp: App {
         Window(appDisplayName, id: "main") {
             Launcher(s: session, updater: updater)
                 .onAppear { if !session.profile.isolated { updater.check() } }
-                .frame(minWidth: 1020, minHeight: 660)
+                .frame(minWidth: 640, minHeight: 540)
                 .tint(mint)
                 .preferredColorScheme(.dark)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -82,36 +82,49 @@ struct Launcher: View {
     @State private var reset = false
     @State private var copied = false
     @State private var firstVisit = true
+    @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
+    @State private var autoCollapsedSidebar = false
 
     var body: some View {
-        NavigationSplitView {
-            sidebar.navigationSplitViewColumnWidth(min: 200, ideal: 218, max: 280)
-        } detail: {
-            detail
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    VStack(spacing: 0) {
-                        update
-                        liveProcessBanner
-                    }
-                }
-                .navigationTitle((page ?? .play).rawValue)
-                .navigationSubtitle((page ?? .play).subtitle)
-                .toolbar {
-                    ToolbarItem {
-                        Button {
-                            updater.check(manual: true)
-                        } label: {
-                            Label(updater.checking ? "Checking…" : "Check Updates", systemImage: "arrow.triangle.2.circlepath")
+        GeometryReader { winGeo in
+            NavigationSplitView(columnVisibility: $columnVisibility) {
+                sidebar.navigationSplitViewColumnWidth(min: 190, ideal: 214, max: 260)
+            } detail: {
+                detail
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        VStack(spacing: 0) {
+                            update
+                            liveProcessBanner
                         }
-                        .disabled(updater.checking || updater.installing || s.running)
-                        .help("Check GitHub for a newer Winmac-Better release")
                     }
-                    if [.play, .settings, .controls, .switches].contains(page) {
+                    .navigationTitle((page ?? .play).rawValue)
+                    .navigationSubtitle((page ?? .play).subtitle)
+                    .toolbar {
                         ToolbarItem {
-                            Button("Reset all") { reset = true }.help("Put every launch option back to its default")
+                            Button {
+                                updater.check(manual: true)
+                            } label: {
+                                Label(updater.checking ? "Checking…" : "Check Updates", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            .disabled(updater.checking || updater.installing || s.running)
+                            .help("Check GitHub for a newer Winmac-Better release")
+                        }
+                        if [.play, .settings, .controls, .switches].contains(page) {
+                            ToolbarItem {
+                                Button("Reset all") { reset = true }.help("Put every launch option back to its default")
+                            }
                         }
                     }
+            }
+            .onChange(of: winGeo.size.width) { _, newWidth in
+                if newWidth < 840 && !autoCollapsedSidebar {
+                    autoCollapsedSidebar = true
+                    columnVisibility = .detailOnly
+                } else if newWidth >= 980 && autoCollapsedSidebar {
+                    autoCollapsedSidebar = false
+                    columnVisibility = .all
                 }
+            }
         }
         .onAppear {
             if firstVisit && s.needsSetup { page = .setup }

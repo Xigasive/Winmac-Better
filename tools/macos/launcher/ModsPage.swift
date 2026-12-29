@@ -1015,18 +1015,34 @@ struct ModsPage: View {
 
     private var pluginsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Heading("Plugins (.dll / .asi)")
-                Spacer()
-                if !snapshot.plugins.isEmpty {
-                    TextField("Filter plugins…", text: $search)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 180)
-                    Picker("Filter", selection: $filter) {
-                        Text("All (\(snapshot.plugins.count))").tag("all")
-                        Text("Active (\(snapshot.activeCount))").tag("active")
-                        Text("Off (\(snapshot.disabledCount))").tag("disabled")
-                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    Heading("Plugins (.dll / .asi)")
+                    Spacer()
+                    if !snapshot.plugins.isEmpty {
+                        TextField("Filter plugins…", text: $search)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(minWidth: 140, idealWidth: 180, maxWidth: 220)
+                        Picker("Filter", selection: $filter) {
+                            Text("All (\(snapshot.plugins.count))").tag("all")
+                            Text("Active (\(snapshot.activeCount))").tag("active")
+                            Text("Off (\(snapshot.disabledCount))").tag("disabled")
+                        }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Heading("Plugins (.dll / .asi)")
+                    if !snapshot.plugins.isEmpty {
+                        HStack(spacing: 10) {
+                            TextField("Filter plugins…", text: $search)
+                                .textFieldStyle(.roundedBorder)
+                            Picker("Filter", selection: $filter) {
+                                Text("All (\(snapshot.plugins.count))").tag("all")
+                                Text("Active (\(snapshot.activeCount))").tag("active")
+                                Text("Off (\(snapshot.disabledCount))").tag("disabled")
+                            }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                        }
+                    }
                 }
             }
 
@@ -1321,7 +1337,7 @@ struct ModsPage: View {
             }
         }
         .padding(20)
-        .frame(width: 560)
+        .frame(minWidth: 380, idealWidth: 560, maxWidth: 640)
     }
 
     // MARK: Actions
