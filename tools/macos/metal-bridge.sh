@@ -120,6 +120,12 @@ if [ "$clang_arch" = x86_64 ]; then
         "$bridge/msc-worker.c" -lpthread
     codesign -s - -f "$out/x86_64-unix/winmac-msc-worker" 2>/dev/null
 fi
+if [ "$(uname -m)" = arm64 ]; then
+    /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O3 -g \
+        -Wall -Wno-unused-function -o "$out/arm64-unix/winmac-msc-worker" \
+        "$bridge/msc-worker.c" -lpthread
+    codesign -s - -f "$out/arm64-unix/winmac-msc-worker" 2>/dev/null
+fi
 
 cat > "$bridge_src" <<'OBJC'
 // The unix side of WinMac's Metal backend. Wine calls these entries from

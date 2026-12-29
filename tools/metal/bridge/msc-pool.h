@@ -399,7 +399,12 @@ static int msc_pool_convert(u64 dxil, u64 len, int mode, int dual, int family,
 
     struct msc_resp_hdr resp;
     if (msc_io_read_all(slot.fd, &resp, sizeof(resp)) != 1 || resp.magic != MSC_RESP_MAGIC) {
+        // The worker received the shader and died (e.g. SIGSEGV inside Apple's libmetalirconverter).
+        // Never fall back in-process on a poison shader that just crashed an isolated worker:
+        // reap the worker cleanly and report the shader refused so prebuild / gameplay continues.
         msc_slot_close_reap(&slot, 1);
+        snprintf(err, errlen, "converter worker crashed on shader (isolated)");
+        res = 0;
         goto release_slot;
     }
 

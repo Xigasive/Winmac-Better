@@ -269,8 +269,12 @@ ensure_native_prebuilder() {
     # A library older than its bridge refuses every pipeline: made again here, or Wine prepares.
     sh "$ROOT/tools/macos/native-bridge.sh" "$_dylib" || return 1
     if [ -z "${WINMAC_MSC_LIB:-}" ]; then
-        _msc="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
-        [ -f "$_msc" ] && export WINMAC_MSC_LIB="$_msc"
+        for _msc in \
+            "$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" \
+            "$ROOT/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib" \
+            "$HOME/Library/Caches/winmac-macos/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"; do
+            [ -f "$_msc" ] && { export WINMAC_MSC_LIB="$_msc"; break; }
+        done
     fi
     if [ -z "${_WINMAC_NATIVE_BUILT:-}" ]; then
         build_cargo build --quiet --release -p winmac || return 1
@@ -531,7 +535,13 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
                 _rc=0
                 run_pack_pipelines_step "$prebuild_log" "$mode" "$jobs" || _rc=$?
                 printf '\nWINMAC_END %s\n' "$_rc" >> "$prebuild_log"
-                [ "$_rc" -eq 0 ] || exit "$_rc"
+                if [ "$_rc" -ne 0 ]; then
+                    if [ "$mode" = full ]; then
+                        echo "Metal pipeline preparation ended with status $_rc; continuing into the game with cached pipelines." >&2
+                    else
+                        exit "$_rc"
+                    fi
+                fi
                 [ "$mode" = full ] || exit 0
             elif [ "$mode" = auto ] && { [ -n "${WINMAC_METAL_NO_CACHE+x}" ] || [ "${WINMAC_METAL_CACHE:-}" = 0 ]; }; then
                 echo "Skipping shader preparation with caching disabled" >&2
