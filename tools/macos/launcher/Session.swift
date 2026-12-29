@@ -388,10 +388,12 @@ final class Session: ObservableObject {
 
     /// The ready-built engine, or nil for one built from source.
     var engine: EngineInfo? { cachedEngine }
-    /// A ready-built engine belongs to one version of WinMac: an update of the app brings its own.
+    /// A ready-built engine belongs to one release of Winmac-Better: an in-app update prompts to update the engine too.
     var engineOutdated: Bool {
-        guard let engine, let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else { return false }
-        return engine.version != version
+        guard let engine, let info = Bundle.main.infoDictionary,
+              let version = info["CFBundleShortVersionString"] as? String else { return false }
+        let display = (info["CFBundleDisplayName"] as? String) ?? ""
+        return engine.version != version || (!display.isEmpty && engine.fork != display)
     }
     @Published var installingEngine = false
     @Published var benchmarking = false

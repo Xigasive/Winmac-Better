@@ -1,12 +1,14 @@
 // WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 import SwiftUI
 
+private let appDisplayName = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String) ?? "Winmac-Better.V.0.2"
+
 @main
 struct WinMacApp: App {
     @StateObject private var session = Session()
     @StateObject private var updater = Updater()
     var body: some Scene {
-        Window("Winmac-Better.V.0.1", id: "main") {
+        Window(appDisplayName, id: "main") {
             Launcher(s: session, updater: updater)
                 .onAppear { if !session.profile.isolated { updater.check() } }
                 .frame(minWidth: 1020, minHeight: 660)
@@ -27,7 +29,7 @@ struct WinMacApp: App {
             CommandGroup(after: .appInfo) {
                 Button(updater.checking ? "Checking for Updates…" : "Check for Updates…") {
                     updater.check(manual: true)
-                    NSApp.windows.first { $0.title == "Winmac-Better.V.0.1" }?.makeKeyAndOrderFront(nil)
+                    NSApp.windows.first { $0.title == appDisplayName }?.makeKeyAndOrderFront(nil)
                 }.disabled(updater.checking || updater.installing)
             }
         }
@@ -89,6 +91,15 @@ struct Launcher: View {
                 .navigationTitle((page ?? .play).rawValue)
                 .navigationSubtitle((page ?? .play).subtitle)
                 .toolbar {
+                    ToolbarItem {
+                        Button {
+                            updater.check(manual: true)
+                        } label: {
+                            Label(updater.checking ? "Checking…" : "Check Updates", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .disabled(updater.checking || updater.installing || s.running)
+                        .help("Check GitHub for a newer Winmac-Better release")
+                    }
                     if [.play, .settings, .controls, .switches].contains(page) {
                         ToolbarItem {
                             Button("Reset all") { reset = true }.help("Put every launch option back to its default")
@@ -145,7 +156,7 @@ struct Launcher: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text("Winmac-Better.V.0.1").font(.headline.weight(.bold)).foregroundStyle(.white).lineLimit(1)
+                    Text(appDisplayName).font(.headline.weight(.bold)).foregroundStyle(.white).lineLimit(1)
                 }
                 if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
                     Text("Based on WinMac v\(version) · ARM64 Metal").font(.caption2.weight(.medium)).foregroundStyle(mint.opacity(0.85))
@@ -253,7 +264,7 @@ struct Launcher: View {
                     }
                     Spacer()
                     if release.mirror == nil {
-                        Link("Release notes", destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                        Link("Release notes", destination: URL(string: "https://github.com/Xigasive/Winmac-Better/releases/latest")!)
                     }
                     Button("Later") { updater.available = nil }
                     Button("Update & Restart") { updater.install() }
@@ -366,7 +377,7 @@ struct Launcher: View {
             }
             Heading("Credits & Acknowledgements")
             Panel {
-                Text("**Winmac-Better.V.0.1** is a community fork built on top of **WinMac** by **sahib453** and the **WinMac contributors**.")
+                Text("**\(appDisplayName)** is a community fork built on top of **WinMac** by **sahib453** and the **WinMac contributors**.")
                     .wraps()
                 Text("A huge thank you to **sahib453** and all **WinMac contributors** for making the native Metal backend, ARM64EC runtime, and macOS compatibility layer possible! Licensed under GPL-3.0-or-later (see NOTICE).")
                     .font(.callout).foregroundStyle(.secondary).wraps()

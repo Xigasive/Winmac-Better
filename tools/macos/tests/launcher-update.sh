@@ -90,7 +90,7 @@ touch "$repo/new"
 git -C "$repo" add new
 git -C "$repo" commit -qm release
 git -C "$repo" tag "v$version"
-git config --global url."$repo".insteadOf https://github.com/sahib453/WinMac.git
+git config --global url."$repo".insteadOf https://github.com/Xigasive/Winmac-Better.git
 echo '# edit' >> "$work/checkout/setup.sh"
 if bash "$script" "$work/checkout" "$work/update.zip" "v$version"; then exit 1; fi
 test ! -e "$work/checkout/new"

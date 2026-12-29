@@ -398,7 +398,7 @@ struct PlayPage: View {
         let isPlayAction = !s.running && !s.needsSetup && !s.settings.exe.isEmpty
         return VStack(alignment: .leading, spacing: 14) {
             FlowLayout(spacing: 8, lineSpacing: 8) {
-                Tag("Winmac-Better.V.0.1", color: mint)
+                Tag((Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String) ?? "Winmac-Better.V.0.2", color: mint)
                 if s.settings.arm64Translator != nil {
                     Tag("ARM64EC Native", color: steamGreenTop)
                 }

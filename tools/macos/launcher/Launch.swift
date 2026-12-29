@@ -1262,8 +1262,10 @@ enum SessionHistory {
     private static func writeComparisonLog(_ reports: [SessionReport], in dir: URL) {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm"
+        let appName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? "Winmac-Better"
         var lines: [String] = [
-            "# Winmac-Better.V.0.1 Session FPS & Memory Comparison Log",
+            "# \(appName) Session FPS & Memory Comparison Log",
             "# Generated automatically after each run (toggle in Play or Settings -> While you play).",
             ""
         ]

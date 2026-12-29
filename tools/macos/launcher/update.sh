@@ -7,12 +7,12 @@ cd "$1"
 zip=$2
 tag=$3
 # A release from a mirror (mirror-update.sh) names the mirror and the commit whose signed tag it verified.
-source=${4:-https://github.com/sahib453/WinMac.git}
+source=${4:-https://github.com/Xigasive/Winmac-Better.git}
 expected=${5:-}
 fail() { echo "$*" >&2; exit 1; }
 [[ -f .winmac-root && -x setup.sh && -d WinMac.app && ! -L WinMac.app ]] ||
     fail "Keep WinMac.app in its original writable WinMac folder."
-[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid release tag."
+[[ $tag =~ ^Winmac-Better\.V\.[0-9]+(\.[0-9]+)*$ || $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid release tag."
 mkdir .winmac-update || fail "Check folder permissions and any unfinished .winmac-update folder."
 work="$PWD/.winmac-update"
 backup="$work/previous"
@@ -34,10 +34,19 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p "$backup/target"
 ditto -x -k "$zip" "$work"
-stage="$work/WinMac"
+stage="$work/Winmac-Better"
+[[ -d $stage ]] || stage="$work/WinMac"
 app="$stage/WinMac.app"
+version_ok=no
+if [[ $tag =~ ^Winmac-Better\.V\. ]]; then
+    got_better=$(plutil -extract WinMacBetterVersion raw "$app/Contents/Info.plist" 2>/dev/null || true)
+    [[ $got_better == "${tag#Winmac-Better.V.}" ]] && version_ok=yes
+else
+    got_ver=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist" 2>/dev/null || true)
+    [[ $got_ver == "${tag#v}" ]] && version_ok=yes
+fi
 [[ -f $stage/.winmac-root && -x $stage/setup.sh && -x $stage/tools/macos/repro-native.sh &&
-   $(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist") == "${tag#v}" &&
+   $version_ok == yes &&
    $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == com.sahib453.winmac.launcher ]] ||
     fail "The release is incomplete or has the wrong version."
 codesign --verify --strict "$app"

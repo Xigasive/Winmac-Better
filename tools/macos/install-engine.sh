@@ -72,7 +72,8 @@ trap 'exit 129' HUP
 step 2 "Downloading the engine"
 if [ -z "$archive" ]; then
     name=WinMac-engine-v$version.tar.xz
-    base=${WINMAC_ENGINE_URL:-https://github.com/Xigasive/Winmac-Better/releases/download/Winmac-Better.V.0.1}
+    fork_tag=$(plutil -extract CFBundleDisplayName raw "$root/tools/macos/launcher/Info.plist" 2>/dev/null || echo "Winmac-Better.V.0.2")
+    base=${WINMAC_ENGINE_URL:-https://github.com/Xigasive/Winmac-Better/releases/download/$fork_tag}
     cache=$HOME/Library/Caches/WinMac
     archive=$cache/$name
     mkdir -p "$cache"

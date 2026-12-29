@@ -7,6 +7,7 @@ import Foundation
 struct EngineInfo: Decodable, Equatable {
     var version: String
     var commit: String?
+    var fork: String?
 
     static func installed(root: URL) -> EngineInfo? {
         (try? Data(contentsOf: root.appendingPathComponent("target/engine/engine.json")))

@@ -4,7 +4,8 @@
 <key>CFBundleExecutable</key><string>WinMac</string>
 <key>CFBundleIdentifier</key><string>com.sahib453.winmac.launcher</string>
 <key>CFBundleName</key><string>WinMac</string>
-<key>CFBundleDisplayName</key><string>Winmac-Better.V.0.1</string>
+<key>CFBundleDisplayName</key><string>Winmac-Better.V.0.2</string>
+<key>WinMacBetterVersion</key><string>0.2</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>WinMac.icns</string>
 <key>CFBundleShortVersionString</key><string>0.1.21</string>

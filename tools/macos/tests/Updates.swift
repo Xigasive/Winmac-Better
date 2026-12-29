@@ -38,5 +38,23 @@ struct UpdateTests {
         precondition(full.fits(readyBuilt: true))
         full.mirror = "https://mirror.invalid/WinMac.git"
         precondition(!full.fits(readyBuilt: true) && full.fits(readyBuilt: false))
+
+        // Winmac-Better fork tags and assets.
+        precondition(release("Winmac-Better.V.0.2").newer(than: "0.1"))
+        precondition(release("Winmac-Better.V.0.10").newer(than: "0.2"))
+        precondition(!release("Winmac-Better.V.0.2").newer(than: "0.2"))
+        precondition(!release("Winmac-Better.V.0.1").newer(than: "0.2"))
+        let betterJson = """
+        {"tag_name":"Winmac-Better.V.0.2","draft":false,"prerelease":false,"assets":[
+            {"name":"Winmac-Better.V.0.2-M1-M5-macOS-arm64.zip","digest":"sha256:betterzip"},
+            {"name":"WinMac-engine-v0.1.21.tar.xz"},
+            {"name":"WinMac-engine-v0.1.21.tar.xz.sha256"}]}
+        """
+        let better = try JSONDecoder().decode(Release.self, from: Data(betterJson.utf8))
+        precondition(better.archive == "Winmac-Better.V.0.2-M1-M5-macOS-arm64.zip")
+        precondition(better.digest == "sha256:betterzip")
+        precondition(better.engine == "WinMac-engine-v0.1.21.tar.xz")
+        precondition(better.fits(readyBuilt: true))
+        print("Update tests passed")
     }
 }

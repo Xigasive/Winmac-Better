@@ -16,21 +16,38 @@ struct Release: Decodable {
     /// mirror-update.sh installs it from its SSH-signed tag.
     var mirror: String? = nil
 
-    var archive: String { "WinMac-\(tag_name)-macOS-arm64.zip" }
+    var archive: String {
+        if let exact = assets.first(where: { $0.name == "\(tag_name)-M1-M5-macOS-arm64.zip" }) { return exact.name }
+        if let better = assets.first(where: { $0.name.hasPrefix("Winmac-Better") && $0.name.hasSuffix(".zip") }) { return better.name }
+        return "WinMac-\(tag_name)-macOS-arm64.zip"
+    }
     var digest: String? { assets.first { $0.name == archive }?.digest }
 
-    /// The ready-built engine of this release (tools/macos/package-engine.sh), uploaded after the release is made.
-    var engine: String { "WinMac-engine-\(tag_name).tar.xz" }
+    /// The ready-built engine of this release (tools/macos/package-engine.sh), uploaded beside the release ZIP.
+    var engine: String? {
+        assets.first { $0.name.hasPrefix("WinMac-engine-") && $0.name.hasSuffix(".tar.xz") }?.name
+    }
     /// A Mac with the ready-built engine could not play after an update whose engine is not there yet, and it has no
     /// tools to build one. A mirror holds sources only, so it never fits such a Mac.
     func fits(readyBuilt: Bool) -> Bool {
-        !readyBuilt || (mirror == nil && [engine, engine + ".sha256"].allSatisfy { name in assets.contains { $0.name == name } })
+        guard readyBuilt else { return true }
+        guard mirror == nil, let engine else { return false }
+        return assets.contains { $0.name == engine + ".sha256" }
+    }
+
+    static func releaseNumber(from tag: String) -> String? {
+        if tag.range(of: #"^Winmac-Better\.V\.[0-9]+(\.[0-9]+)*\z"#, options: .regularExpression) != nil {
+            return String(tag.dropFirst("Winmac-Better.V.".count))
+        }
+        if tag.range(of: #"^v[0-9]+[.][0-9]+[.][0-9]+\z"#, options: .regularExpression) != nil {
+            return String(tag.dropFirst())
+        }
+        return nil
     }
 
     func newer(than current: String) -> Bool {
-        guard !draft, !prerelease,
-              tag_name.range(of: #"^v[0-9]+[.][0-9]+[.][0-9]+\z"#, options: .regularExpression) != nil else { return false }
-        return current.compare(String(tag_name.dropFirst()), options: .numeric) == .orderedAscending
+        guard !draft, !prerelease, let version = Self.releaseNumber(from: tag_name) else { return false }
+        return current.compare(version, options: .numeric) == .orderedAscending
     }
 
     func install(in directory: URL, resources: URL) async throws {
@@ -42,7 +59,7 @@ struct Release: Decodable {
         guard let digest, digest.hasPrefix("sha256:") else {
             throw UpdateError("GitHub has no SHA-256 checksum for this release.")
         }
-        let url = URL(string: "https://github.com/sahib453/WinMac/releases/download/\(tag_name)/\(archive)")!
+        let url = URL(string: "https://github.com/Xigasive/Winmac-Better/releases/download/\(tag_name)/\(archive)")!
         let (file, response) = try await URLSession.shared.download(from: url)
         defer { try? FileManager.default.removeItem(at: file) }
         try Self.validate(response)
@@ -138,12 +155,15 @@ final class Updater: ObservableObject {
         Task {
             defer { checking = false }
             let readyBuilt = FileManager.default.fileExists(atPath: root.appendingPathComponent("target/engine/engine.json").path)
-            guard let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else {
+            let info = Bundle.main.infoDictionary
+            guard let version = (info?["WinMacBetterVersion"] as? String)
+                ?? (info?["CFBundleShortVersionString"] as? String) else {
                 if manual { notice = "Can’t read the installed version." }
                 return
             }
+            let display = (info?["CFBundleDisplayName"] as? String) ?? "Winmac-Better.V.\(version)"
             do {
-                let url = URL(string: "https://api.github.com/repos/sahib453/WinMac/releases/latest")!
+                let url = URL(string: "https://api.github.com/repos/Xigasive/Winmac-Better/releases/latest")!
                 let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
                 let (data, response) = try await URLSession.shared.data(for: request)
                 try Release.validate(response)
@@ -151,23 +171,12 @@ final class Updater: ObservableObject {
                 let newer = release.newer(than: version)
                 available = newer && release.fits(readyBuilt: readyBuilt) ? release : nil
                 if manual && available == nil {
-                    notice = newer ? "WinMac \(release.tag_name) is out, but its ready-built engine is not there yet. Try again later."
-                        : "WinMac v\(version) is up to date."
+                    notice = newer ? "\(release.tag_name) is out, but its ready-built engine is not uploaded yet. Try again later."
+                        : "\(display) is up to date."
                 }
             } catch {
-                // GitHub did not answer: ask the mirrors, in order, for a newer signed release tag. They need Git and a
-                // build, which a Mac with the ready-built engine may not have.
                 if readyBuilt {
                     if manual { notice = error.localizedDescription }
-                    return
-                }
-                for mirror in Self.mirrors {
-                    guard let output = await Release.tags(at: mirror) else { continue }
-                    let release = Release.newest(lsRemote: output, mirror: mirror)
-                    available = release.flatMap { $0.newer(than: version) ? $0 : nil }
-                    if manual && available == nil {
-                        notice = "WinMac v\(version) is up to date. GitHub didn’t answer, so a mirror was checked."
-                    }
                     return
                 }
                 if manual { notice = error.localizedDescription }
