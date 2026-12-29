@@ -19,6 +19,7 @@ cat > "$TMP/test.m" <<'OBJC'
 typedef uint64_t u64;
 static id<MTLDevice> device;
 static int gpu_family = 1009;
+static double hdr_headroom(void) { return 0.0; }
 static void apply_mesh_req_tpg(id d, NSUInteger x, NSUInteger y, NSUInteger z) { (void)d; (void)x; (void)y; (void)z; }
 #include "wire-overlay.h"
 
@@ -142,7 +143,7 @@ int main(void) { @autoreleasepool {
     struct wire_resolve_params wp = {
         .size = { OUTW, OUTH }, .gain = 0.85f, .k = 1.0f, .color = { 0.05f, 0.05f, 0.05f },
         .reversed = 1, .shift = { 0.0f, 0.0f }, .scale = { (float)W / OUTW, (float)H / OUTH },
-        .depth = sceneDep.gpuResourceID._impl, .look = { 0.0f, 0.0f }, .dark = 0.2f, .pad = 0.0f
+        .depth = sceneDep.gpuResourceID._impl, .look = { 0.0f, 0.0f }, .dark = 0.2f, .knee = 4.0f, .edge = 1.0f
     };
     id<MTLComputePipelineState> wr_p0 = wire_resolve_pipeline(1), wr_p1 = wire_resolve_steady_pipeline(1);
     id<MTLComputePipelineState> wf_p0 = wire_resolve_pipeline(0), wf_p1 = wire_resolve_steady_pipeline(0);

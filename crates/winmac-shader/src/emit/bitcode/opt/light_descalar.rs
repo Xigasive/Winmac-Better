@@ -915,12 +915,15 @@ mod tests {
             let Op::Phi(edges) = &mut m.insts[rem as usize].op else { unreachable!() };
             edges[0].0 = union;
             check::ssa(&m).unwrap();
-            let run = |m: &Module| -> Vec<Did> {
-                (0..24).map(|seed| Group::run(m, seed, [32, 1, 1], false)).collect()
+            let run = |m: &Module| -> Vec<(Vec<Vec<check::Event>>, Option<String>, bool, u32)> {
+                (0..24).map(|seed| {
+                    let d = Group::run(m, seed, [32, 1, 1], false);
+                    (d.threads, d.fault, d.cut, d.met)
+                }).collect()
             };
             let before = run(&m);
-            assert!(before.iter().all(|d| d.fault.is_none() && !d.cut));
-            assert!(before.iter().any(|d| d.threads[1] != d.threads[2]));
+            assert!(before.iter().all(|(_, fault, cut, _)| fault.is_none() && !cut));
+            assert!(before.iter().any(|(threads, ..)| threads[1] != threads[2]));
             // As a translation with every switch runs them.
             m.first_lane(Some([32, 1, 1]));
             m.typed_fuse();

@@ -361,8 +361,11 @@ mod tests {
         }
     }
 
-    fn runs(m: &Module, size: [u32; 3]) -> Vec<Did> {
-        (0..6).map(|seed| Group::run(m, seed, size, false)).collect()
+    fn runs(m: &Module, size: [u32; 3]) -> Vec<(Vec<Vec<check::Event>>, Option<String>, bool, u32)> {
+        (0..6).map(|seed| {
+            let d = Group::run(m, seed, size, false);
+            (d.threads, d.fault, d.cut, d.met)
+        }).collect()
     }
 
     #[test]
@@ -593,7 +596,7 @@ mod tests {
             k.m.terminate(k.b, Term::Ret);
             check::ssa(&k.m).unwrap();
             let before = runs(&k.m, size);
-            assert!(before.iter().all(|d| d.fault.is_none() && !d.cut), "seed {seed}: {:?}", before[0].fault);
+            assert!(before.iter().all(|(_, fault, cut, _)| fault.is_none() && !cut), "seed {seed}: {:?}", before[0].1);
             had += k.firsts();
             k.m.first_lane(Some(size));
             left += k.firsts();

@@ -490,6 +490,7 @@ fn wire_overlay_on() -> bool {
 }
 
 impl MetalPipeline {
+    #[cfg(windows)]
     pub(crate) fn stores_texture(&self) -> bool {
         *self.stores_texture.get_or_init(|| {
             self.stages.iter().any(|(s, _)| {
