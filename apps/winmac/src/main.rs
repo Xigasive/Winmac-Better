@@ -58,6 +58,8 @@ mod tables;
 mod title_code;
 #[cfg(any(windows, target_os = "macos"))]
 mod translate;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod fence_sleep;
 #[cfg(windows)]
 mod weather;
 
