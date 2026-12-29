@@ -20,7 +20,7 @@ struct Option: Identifiable {
         case "WINMAC_KEYS": "On (default)"
         case "WINMAC_WINE_RUNTIME": "Rosetta 2 (default)"
         case "WINMAC_LOW_LATENCY": "Auto (Balanced on M1–M4)"
-        case "WINMAC_METALFX_FG_MAX_GPU_MS": "Auto (48 ms on M1–M4)"
+        case "WINMAC_METALFX_FG_MAX_GPU_MS": "Off (default)"
         case "WINMAC_METAL_GOVERNOR_GB": "Auto (9.5 GB on 16 GB Mac)"
         case "WINMAC_TEXTURE_BACK_EVERY": "Auto (Every 4 on M1–M4)"
         default: "Default"
@@ -61,7 +61,7 @@ let display = [
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
     Option("METALFX_FG_FACTOR", "Frame generation multiplier", "2:2x|3:3x (Experimental)", "3x makes two frames between every two rendered ones (e.g. 30 → 90 fps) using Metal 4 FG settle. Measured on M5 Pro only; untested on M1–M4. Best on 120 Hz+ displays; adds ~10 ms latency and extra VRAM."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
-    Option("METALFX_FG_MAX_GPU_MS", "Pause FG under heavy GPU", "0:Off (always keep FG)|35:35 ms (strict)|42:42 ms|48:48 ms (balanced)|55:55 ms|65:65 ms", "Pauses generated frames automatically while smoothed GPU frame time exceeds this threshold (resumes at 85%), so frame generation never competes with real frames during heavy driving. Default 48 ms on M1–M4."),
+    Option("METALFX_FG_MAX_GPU_MS", "Pause FG under heavy GPU", "0:Off (always keep FG)|35:35 ms (strict)|42:42 ms|48:48 ms|55:55 ms|65:65 ms", "Optional: pauses generated frames while smoothed GPU frame time exceeds this threshold (resumes at 85%). Off by default so frame generation stays smooth."),
     Option("LOW_LATENCY", "Low-latency pacing", "0:Off|balanced:Balanced (2 frames)|1:Snappy (1 frame)|2:Ultra (0 queued)", "Caps GPU queue depth at present to stop CPU queue runaway and 500+ ms input lag. Balanced (2 frames, default on M1–M4) overlaps CPU & GPU smoothly; Snappy (1 frame) minimizes input delay."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),

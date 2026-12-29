@@ -536,21 +536,25 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_PLACED_CACHE 1
   d WINMAC_METAL_AMORTIZE_VIEW_PRUNE 1
   d WINMAC_METAL_CLEAN_VERIFY 1
-  # GPU-queue pacing, heavy-load FG auto-pause, and water readback cadence on Apple family 7-9 (M1-M4):
-  # prevents CPU queue runaway (>400 ms ahead of GPU / >500 ms input lag) and FG GPU contention during dense driving.
+  # GPU-queue pacing and water readback cadence on Apple family 7-9 (M1-M4):
+  # prevents CPU queue runaway (>400 ms ahead of GPU / >500 ms input lag) and cuts water readback overhead.
   # Any user setting in WinMac.app or the environment overrides these defaults.
+  # (WINMAC_METALFX_FG_MAX_GPU_MS stays off by default: 48 ms paused 83% of FG frames on M4 Air.)
   case "$fg_family" in
     1007|1008|1009)
       d WINMAC_LOW_LATENCY balanced
-      d WINMAC_METALFX_FG_MAX_GPU_MS 48
       d WINMAC_TEXTURE_BACK_EVERY 4
       ;;
   esac
-  # Metal 4 texture view pools (macOS 26+): places shader-only views in MTLTextureViewPool instead of
-  # allocating/retaining an Obj-C MTLTexture object per view (falls back to objects automatically if unsupported).
+  # Metal 4 texture view pools (macOS 26+): kept opt-in on M1-M4 (single global view_pool_lock contended
+  # under 4 heap sync threads during 15-20k view misses/frame on M4 Air); enabled on Apple family 10 (M5).
+  case "$fg_family" in
+    1010)
+      d WINMAC_METAL_VIEW_POOL 1
+      ;;
+  esac
   case "$fg_family" in
     1009|1010)
-      d WINMAC_METAL_VIEW_POOL 1
       # Bit-safe / verified shader optimization passes on Apple family 9/10 (M3-M5) to lower GPU frame time
       # without reducing image quality. First start after enabling rebuilds translated shader cache once.
       d WINMAC_NO_LOOP_DISCARD 1
