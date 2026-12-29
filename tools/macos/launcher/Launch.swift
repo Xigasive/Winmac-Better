@@ -55,6 +55,7 @@ let display = [
     renderQuality,
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
+    Option("METALFX_FG_FACTOR", "Frame generation multiplier", "2:2x|3:3x (Experimental)", "3x makes two frames between every two rendered ones (e.g. 30 → 90 fps) using Metal 4 FG settle. Measured on M5 Pro only; untested on M1–M4. Best on 120 Hz+ displays; adds ~10 ms latency and extra VRAM."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("LOW_LATENCY", "Low-latency pacing", "0:Off|balanced:Balanced (2 frames)|1:Snappy (1 frame)|2:Ultra (0 queued)", "Caps GPU queue depth at present. Balanced (2 frames) overlaps CPU & GPU smoothly for higher FPS on Air/16 GB; Snappy (1 frame) minimizes input delay."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
@@ -425,6 +426,14 @@ struct Settings {
         }
     }
 
+    // Move any previously set custom WINMAC_METALFX_FG_FACTOR override into the main option.
+    mutating func migrateFrameGenFactor() {
+        let key = "WINMAC_METALFX_FG_FACTOR"
+        if let old = extra.removeValue(forKey: key), values[key] == nil, ["2", "3"].contains(old) {
+            values[key] = old
+        }
+    }
+
     static func validCustomKey(_ name: String) -> Bool {
         name.hasPrefix("WINMAC_") && name.utf8.count > 7 && name.utf8.dropFirst(7).allSatisfy {
             (65...90).contains($0) || (48...57).contains($0) || $0 == 95
@@ -584,7 +593,9 @@ struct Settings {
             || (fsrMode == nil && values[upscaler.id] ?? "temporal" != "temporal") {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
         }
-        if values["WINMAC_METALFX_FG"] == "0" { options.removeAll { $0.id == "WINMAC_METALFX_FG_CLEAN" } }
+        if values["WINMAC_METALFX_FG"] == "0" {
+            options.removeAll { ["WINMAC_METALFX_FG_FACTOR", "WINMAC_METALFX_FG_CLEAN"].contains($0.id) }
+        }
         return options
     }
 
@@ -615,6 +626,11 @@ struct Settings {
         if ignoredOverrides.contains(key) { return allOptions.first { $0.id == "RAYS" } }
         if fsrMode != nil && ["WINMAC_FSR4", "WINMAC_FSR4_MODE"].contains(key) { return upscaler }
         if arm64Translator != nil && ["WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR"].contains(key) { return wineRuntime }
+        if values["WINMAC_METALFX_FG_FACTOR"] == "3"
+            && active.contains(where: { $0.id == "WINMAC_METALFX_FG_FACTOR" })
+            && ["WINMAC_METALFX_FG_PROJECT", "WINMAC_METALFX_FG_SETTLE"].contains(key) {
+            return allOptions.first { $0.id == "WINMAC_METALFX_FG_FACTOR" }
+        }
         return nil
     }
 
@@ -646,6 +662,12 @@ struct Settings {
             result["WINMAC_ARM64_TRANSLATOR"] = translator
         } else if padActive("WINMAC_DUALSENSE_SPEAKER"), padValue("WINMAC_DUALSENSE_SPEAKER") == "1" {
             result["BRIDGE_DIR"] = "metal-speaker-trial"
+        }
+        // 3x frame generation (fg-triple.h) requires projected frames + settle on Metal 4.
+        // Force both on when 3x is chosen so stale custom overrides (e.g. FG_PROJECT=0) do not silently block 3x.
+        if result["WINMAC_METALFX_FG_FACTOR"] == "3" {
+            result["WINMAC_METALFX_FG_PROJECT"] = "1"
+            result["WINMAC_METALFX_FG_SETTLE"] = "1"
         }
         // FSR 4 takes MetalFX temporal's place on the same inputs, and frame generation works from them as before.
         if let mode = fsrMode {
@@ -1027,6 +1049,7 @@ struct LaunchProfile {
         var saved = data.flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } ?? seed
         saved.migrateAspectRatio()
         saved.migrateGameApp()
+        saved.migrateFrameGenFactor()
         saved.migratePad()
         if saved.values[renderQuality.id] == "balanced" { saved.values[renderQuality.id] = nil }
         return saved

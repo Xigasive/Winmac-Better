@@ -29,6 +29,7 @@ struct PlayPage: View {
             } message: { Text(HDRAdvice.text + "\n\n" + HDRAdvice.later) }
             if s.running { launchProgressCard }
             statusStrip
+            if Settings.frameGeneration { frameGenQuickCard }
             sessionCompareCard
             if wantsHDR { hdrCard }
             goals
@@ -311,6 +312,60 @@ struct PlayPage: View {
             statusTile(icon: "puzzlepiece.extension.fill", title: "Mods Loader",
                        value: modsDetail,
                        accent: s.settings.modsEnabled ? mint : .secondary) { open(.mods) }
+        }
+    }
+
+    private var frameGenQuickCard: some View {
+        let blocked = s.settings.blocked("WINMAC_METALFX_FG")
+        let fgOff = s.settings.chosen("WINMAC_METALFX_FG") == "0"
+        let fg3 = !fgOff && s.settings.chosen("WINMAC_METALFX_FG_FACTOR") == "3"
+        let currentMode = fgOff ? "off" : (fg3 ? "3" : "2")
+
+        return Panel(spacing: 8) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill((fgOff ? Color.secondary : (fg3 ? warning : mint)).opacity(0.16))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: fg3 ? "sparkles.rectangle.stack.fill" : "film.stack.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(fgOff ? .secondary : (fg3 ? warning : mint))
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Frame Generation").font(.headline)
+                        Tag(fgOff ? "Off" : (fg3 ? "3x Experimental" : "2x"), color: fgOff ? .secondary : (fg3 ? warning : mint))
+                    }
+                    if let blocked {
+                        Text(blocked).font(.caption).foregroundStyle(warning).wraps()
+                    } else if fg3 {
+                        Text("Makes 2 frames between every 2 real ones (e.g. 30 → 90 fps). Measured on M5 Pro only (untested on M1–M4); best on 120 Hz+ displays; adds ~10 ms latency. Automatically enables FG project + settle.")
+                            .font(.caption).foregroundStyle(.secondary).wraps()
+                    } else if fgOff {
+                        Text("Off — lowest input latency, shows only rendered frames.")
+                            .font(.caption).foregroundStyle(.secondary).wraps()
+                    } else {
+                        Text("2x — adds 1 generated frame between every 2 real ones (default). Switch to 3x to test triple-frame interpolation on Metal 4.")
+                            .font(.caption).foregroundStyle(.secondary).wraps()
+                    }
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Button("Off") {
+                        s.settings.choose("WINMAC_METALFX_FG", "0")
+                        s.settings.choose("WINMAC_METALFX_FG_FACTOR", nil)
+                    }.buttonStyle(QuickChip(active: currentMode == "off"))
+                    Button("2x") {
+                        s.settings.choose("WINMAC_METALFX_FG", "1")
+                        s.settings.choose("WINMAC_METALFX_FG_FACTOR", nil)
+                    }.buttonStyle(QuickChip(active: currentMode == "2"))
+                    Button("3x") {
+                        s.settings.choose("WINMAC_METALFX_FG", "1")
+                        s.settings.choose("WINMAC_METALFX_FG_FACTOR", "3")
+                    }.buttonStyle(QuickChip(active: currentMode == "3"))
+                }
+                .disabled(s.running || blocked != nil)
+            }
         }
     }
 
