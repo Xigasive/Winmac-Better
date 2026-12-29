@@ -238,12 +238,23 @@ struct ModFolderSnapshot: Equatable {
     var plugins: [ModItem] = []
     var extras: [URL] = []
     var folderWarnings: [String] = []
+    var idlePlugins: [String: String] = [:]
     var luauScripts = 0
     var guardBlockedHooks = 0
     var lastLogName: String?
 
     var activeCount: Int { plugins.filter(\.enabled).count }
     var disabledCount: Int { plugins.filter { !$0.enabled }.count }
+    var prunablePlugins: [ModItem] {
+        plugins.filter { p in
+            guard p.enabled else { return false }
+            if idlePlugins[p.displayName.lowercased()] != nil { return true }
+            switch p.runStatus {
+            case .failed, .skipped: return true
+            default: return false
+            }
+        }
+    }
     var workingCount: Int {
         plugins.filter { if case .verifiedOK = $0.runStatus { return $0.enabled }; return false }.count
     }
@@ -272,6 +283,11 @@ struct ModFolderSnapshot: Equatable {
         var plugins: [ModItem] = []
         var extras: [URL] = []
         let allFileNames = Set(entries.map { $0.lastPathComponent.lowercased() })
+        let hiddenExtras: Set<String> = [
+            "packs", "backups", "disabled", "wm_arm64_guard.dll", "wm_winhttp_stub.dll",
+            "vicehook.log", "viceconsole.log", "arm64_guard.log", "vicerpf_mods.log",
+            "vicehook.ini", "manifest.ini"
+        ]
         for url in entries {
             let rv = try? url.resourceValues(forKeys: Set(keys))
             let isFile = rv?.isRegularFile ?? false
@@ -281,8 +297,11 @@ struct ModFolderSnapshot: Equatable {
                                                 modified: rv?.contentModificationDate ?? .distantPast) {
                 parsed.hasBackup = ModPEPatcher.findExistingBackup(for: url, modsDir: folder) != nil
                 plugins.append(parsed)
-            } else if !lower.hasSuffix(".orig.bak") && lower != "packs" && lower != "backups" {
-                extras.append(url)
+            } else if !lower.hasSuffix(".orig.bak") && !lower.hasSuffix(".log") && !hiddenExtras.contains(lower) {
+                // Only show meaningful mod asset folders (e.g. scripts/, thai/) — hide unrelated clutter.
+                if !isFile && !lower.hasPrefix("vicehook-") {
+                    extras.append(url)
+                }
             }
         }
 
@@ -333,12 +352,22 @@ struct ModFolderSnapshot: Equatable {
         let vhLogDate = try? fm.attributesOfItem(atPath: vhLogURL.path)[.modificationDate] as? Date
         var vhLoaded = Set<String>()
         var vhFailed: [String: String] = [:]
+        var idlePlugins: [String: String] = [:]
         var vhMetal = false
         var vhInputBlock = false
         if let vText = try? String(contentsOf: vhLogURL, encoding: .utf8) {
             for line in vText.components(separatedBy: .newlines) {
                 if line.contains("winmac_overlay_*") && line.contains("Metal mode") { vhMetal = true }
                 if line.contains("winmac_input_set_mod_block") { vhInputBlock = true }
+                if line.contains("ViceLua: ViceMenu is loaded") {
+                    idlePlugins["vicelua.asi"] = "Redundant — ViceMenu already runs Lua mods (safe to remove)."
+                }
+                if line.contains("ViceLuau: Luau scripts: 0 of 0 running") {
+                    idlePlugins["viceluau.asi"] = "Idle — 0 .luau scripts installed (safe to disable for smoother script thread)."
+                }
+                if line.contains("[gta6-mod-sdk] no mods") {
+                    idlePlugins["vicemodsdk.asi"] = "Idle — no Mod SDK plugins installed (safe to disable)."
+                }
                 if let r = line.range(of: "plugin "), let end = line.range(of: " loaded", range: r.upperBound..<line.endIndex) {
                     vhLoaded.insert(String(line[r.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespaces).lowercased())
                 }
@@ -403,6 +432,9 @@ struct ModFolderSnapshot: Equatable {
             if p.pe.importsD3D12OrDXGI && fn != "vicehook.dll" {
                 plugins[i].extraWarning = "Uses D3D12/DXGI — custom D3D12 overlays won't draw on Metal."
             }
+            if let idleNote = idlePlugins[fn] {
+                plugins[i].extraWarning = idleNote
+            }
             if !p.enabled {
                 plugins[i].runStatus = .untested("Disabled (.disabled) — toggle on to load.")
                 continue
@@ -440,7 +472,7 @@ struct ModFolderSnapshot: Equatable {
         extras.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         return ModFolderSnapshot(
             exists: true, plugins: plugins, extras: extras,
-            folderWarnings: warnings, luauScripts: luauCount,
+            folderWarnings: warnings, idlePlugins: idlePlugins, luauScripts: luauCount,
             guardBlockedHooks: guardBlocked, lastLogName: lastLogName
         )
     }
@@ -783,6 +815,12 @@ struct ModsPage: View {
                         Button { repairShims() } label: {
                             Label("Repair Shims", systemImage: "shield.checkered")
                         }.buttonStyle(QuickChip()).disabled(s.running || busyAction != nil)
+
+                        if !snapshot.prunablePlugins.isEmpty {
+                            Button { pruneUnusedMods() } label: {
+                                Label("Clean Unused / Broken (\(snapshot.prunablePlugins.count))", systemImage: "sparkles")
+                            }.buttonStyle(QuickChip(active: true)).disabled(s.running || busyAction != nil)
+                        }
 
                         Button {
                             NSWorkspace.shared.open(URL(fileURLWithPath: s.settings.modsDir))
@@ -1357,6 +1395,25 @@ struct ModsPage: View {
                 await MainActor.run {
                     self.busyAction = nil
                     self.notify(error.localizedDescription, error: true)
+                }
+            }
+        }
+    }
+
+    private func pruneUnusedMods() {
+        let targets = snapshot.prunablePlugins.map(\.displayName)
+        guard !targets.isEmpty else { return }
+        let modsDir = URL(fileURLWithPath: s.settings.modsDir)
+        busyAction = "Cleaning unused/broken plugins…"
+        Task.detached(priority: .userInitiated) {
+            let moved = ModPackManager.prunePlugins(targets, in: modsDir)
+            await MainActor.run {
+                self.busyAction = nil
+                self.reload()
+                if moved.isEmpty {
+                    self.notify("No unused or broken plugins needed cleanup.")
+                } else {
+                    self.notify("Archived \(moved.count) unused/broken plugin(s) to mods/disabled/: \(moved.joined(separator: ", ")).")
                 }
             }
         }

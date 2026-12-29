@@ -717,7 +717,12 @@ enum ModPackManager {
     private static let ignoredScanDirs: Set<String> = [
         "source", "src", "tests", "test", "screenshots", "screenshot", "desktop",
         "docs", "doc", ".git", ".github", "build", "build-mingw", "obj",
-        "examples", "installer", "vscode", "backups", "packs"
+        "examples", "example", "templates", "template", "sdk",
+        "installer", "vscode", "backups", "packs", "disabled"
+    ]
+
+    private static let ignoredTemplateFiles: Set<String> = [
+        "manifest.ini", "fake-game.lua", "test.lua", "spawn-car.js"
     ]
 
     static func packsDirectory(in modsDir: URL) -> URL {
@@ -790,11 +795,15 @@ enum ModPackManager {
                 let ext = fileURL.pathExtension.lowercased()
 
                 if (ext == "dll" || ext == "asi") && !ModPEPatcher.helperShims.contains(low) {
+                    let pe = ModPeInfo.inspect(url: fileURL)
+                    // Skip non-PE or corrupted binaries so broken files aren't deployed into mods/.
+                    guard pe.arch != .unknown else { continue }
                     items.append(DetectedModFile(
                         sourceURL: fileURL, relativeSourcePath: rel, destRelativePath: name,
-                        kind: .binaryPlugin, pe: ModPeInfo.inspect(url: fileURL)
+                        kind: .binaryPlugin, pe: pe
                     ))
                 } else if ext == "luau" {
+                    guard !ignoredTemplateFiles.contains(low) else { continue }
                     let isLib = relLow.contains("/lib/") || relLow.hasPrefix("lib/")
                     let destRel = isLib ? "scripts/lib/\(name)" : "scripts/\(name)"
                     items.append(DetectedModFile(
@@ -802,7 +811,7 @@ enum ModPackManager {
                         kind: isLib ? .luauLib : .luauScript, pe: nil
                     ))
                 } else if ext == "lua" || ext == "js" {
-                    if relLow.contains("example") { continue }
+                    if relLow.contains("example") || ignoredTemplateFiles.contains(low) || low.hasSuffix(".d.lua") { continue }
                     let destRel: String
                     if let r = relLow.range(of: "scripts/") {
                         destRel = String(rel[r.lowerBound...])
@@ -813,7 +822,7 @@ enum ModPackManager {
                         sourceURL: fileURL, relativeSourcePath: rel, destRelativePath: destRel,
                         kind: .script, pe: nil
                     ))
-                } else if (ext == "ini" || ext == "theme") && !low.contains("desktop") {
+                } else if (ext == "ini" || ext == "theme") && !low.contains("desktop") && !ignoredTemplateFiles.contains(low) {
                     items.append(DetectedModFile(
                         sourceURL: fileURL, relativeSourcePath: rel, destRelativePath: name,
                         kind: .config, pe: nil
@@ -930,34 +939,79 @@ enum ModPackManager {
 
         var deployedPaths: [String] = []
         var patchedCount = 0
+        var skippedNotes: [String] = []
+
+        // Detect whether ViceMenu or script payloads exist so idle/duplicate runtimes aren't deployed into active mods/.
+        let scanBinaryNames = Set(scan.items.filter { $0.kind == .binaryPlugin }.map { $0.destRelativePath.lowercased() })
+        let hasViceMenu = scanBinaryNames.contains("vicemenu.asi")
+            || fm.fileExists(atPath: modsDir.appendingPathComponent("ViceMenu.asi").path)
+        let scriptsDir = modsDir.appendingPathComponent("scripts")
+        let existingScripts = ((try? fm.contentsOfDirectory(atPath: scriptsDir.path)) ?? []).map { $0.lowercased() }
+        let hasLuauPayload = scan.items.contains { $0.kind == .luauScript || $0.kind == .luauLib }
+            || existingScripts.contains { $0.hasSuffix(".luau") }
+        let hasJsPayload = scan.items.contains { $0.destRelativePath.lowercased().hasSuffix(".js") }
+            || existingScripts.contains { $0.hasSuffix(".js") && !ignoredTemplateFiles.contains($0) }
 
         for item in scan.items {
-            // 1. Store an organized copy inside mods/packs/<CleanName>/files/
+            // 1. Store an organized backup copy inside mods/packs/<CleanName>/files/
             let storeDest = filesFolder.appendingPathComponent(item.destRelativePath)
             try fm.createDirectory(at: storeDest.deletingLastPathComponent(), withIntermediateDirectories: true)
             if fm.fileExists(atPath: storeDest.path) { try? fm.removeItem(at: storeDest) }
             try fm.copyItem(at: item.sourceURL, to: storeDest)
+
+            // Skip deploying redundant/idle script hosts to active mods/ so they don't add script-thread overhead.
+            let destLow = item.destRelativePath.lowercased()
+            if item.kind == .binaryPlugin {
+                if destLow == "vicelua.asi" && hasViceMenu {
+                    skippedNotes.append("Skipped ViceLua.asi (ViceMenu already runs Lua mods)")
+                    continue
+                }
+                if destLow == "viceluau.asi" && !hasLuauPayload {
+                    skippedNotes.append("Kept ViceLuau.asi archived (no .luau scripts installed)")
+                    continue
+                }
+                if destLow == "vicejs.asi" && !hasJsPayload {
+                    skippedNotes.append("Kept ViceJS.asi archived (no .js scripts installed)")
+                    continue
+                }
+                if destLow == "vicemodsdk.asi" {
+                    skippedNotes.append("Kept ViceModSdk.asi archived (enable manually if you install an SDK mod)")
+                    continue
+                }
+            }
 
             // 2. Deploy to runtime location inside mods/
             let runtimeDest = modsDir.appendingPathComponent(item.destRelativePath)
             try fm.createDirectory(at: runtimeDest.deletingLastPathComponent(), withIntermediateDirectories: true)
             if fm.fileExists(atPath: runtimeDest.path) { try? fm.removeItem(at: runtimeDest) }
             try fm.copyItem(at: item.sourceURL, to: runtimeDest)
-            if !deployedPaths.contains(item.destRelativePath) {
-                deployedPaths.append(item.destRelativePath)
-            }
 
-            // 3. Auto-patch x86_64 binaries when requested
+            // 3. Auto-patch x86_64 binaries when requested; remove broken/unpatchable binaries cleanly.
             if autoPatch, item.kind == .binaryPlugin, let shimsDir {
                 let pe = ModPeInfo.inspect(url: runtimeDest)
+                if pe.arch == .unknown {
+                    try? fm.removeItem(at: runtimeDest)
+                    skippedNotes.append("Removed invalid binary \(item.destRelativePath)")
+                    continue
+                }
                 if pe.arch == .x86_64 && (!pe.arm64ecSafe || pe.importsWinHttp) {
                     if (try? ModPEPatcher.patch(fileURL: runtimeDest, shimsDir: shimsDir, packFolder: packFolder)) != nil {
                         patchedCount += 1
                     }
                 }
             }
+
+            if !deployedPaths.contains(item.destRelativePath) {
+                deployedPaths.append(item.destRelativePath)
+            }
         }
 
+        // Disable ViceHook GitHub update polling automatically to avoid startup stutter & WinHttp stub hits.
+        if deployedPaths.contains(where: { $0.lowercased() == "vicehook.dll" }) {
+            ensureViceHookOfflineConfig(in: modsDir)
+        }
+
+        let allNotes = scan.notes + skippedNotes
         let now = Date()
         let manifest = ModPackManifest(
             name: clean,
@@ -965,13 +1019,46 @@ enum ModPackManager {
             deployedPaths: deployedPaths.sorted(),
             createdAt: now,
             updatedAt: now,
-            notes: scan.notes.isEmpty ? nil : scan.notes.joined(separator: " ")
+            notes: allNotes.isEmpty ? nil : allNotes.joined(separator: " · ")
         )
         try saveManifest(manifest, in: packFolder)
 
         let listed = listPacks(in: modsDir).first { $0.name == clean }
             ?? ModPackInfo(name: clean, folderURL: packFolder, manifest: manifest, binaryCount: 0, scriptCount: 0, patchedCount: patchedCount, needsPatchCount: 0, hasBackups: false)
         return (listed, patchedCount)
+    }
+
+    /// Sets `[updates] check=0` in `mods/ViceHook.ini` so ViceHook does not stall startup probing GitHub.
+    static func ensureViceHookOfflineConfig(in modsDir: URL) {
+        let ini = modsDir.appendingPathComponent("ViceHook.ini")
+        let fm = FileManager.default
+        if let text = try? String(contentsOf: ini, encoding: .utf8) {
+            if text.contains("check=1") {
+                let updated = text.replacingOccurrences(of: "check=1", with: "check=0")
+                try? Data(updated.utf8).write(to: ini, options: .atomic)
+            }
+        } else if fm.fileExists(atPath: modsDir.appendingPathComponent("ViceHook.dll").path) {
+            try? Data("[updates]\ncheck=0\n".utf8).write(to: ini, options: .atomic)
+        }
+    }
+
+    /// Moves idle, redundant, or failed plugins out of active `mods/` into `mods/disabled/` so they never slow down the game.
+    static func prunePlugins(_ names: [String], in modsDir: URL) -> [String] {
+        let fm = FileManager.default
+        let archiveDir = modsDir.appendingPathComponent("disabled", isDirectory: true)
+        var moved: [String] = []
+        for name in names {
+            let src = modsDir.appendingPathComponent(name)
+            guard fm.fileExists(atPath: src.path) else { continue }
+            try? fm.createDirectory(at: archiveDir, withIntermediateDirectories: true)
+            let dst = archiveDir.appendingPathComponent(name)
+            if fm.fileExists(atPath: dst.path) { try? fm.removeItem(at: dst) }
+            if (try? fm.moveItem(at: src, to: dst)) != nil {
+                moved.append(name)
+            }
+        }
+        ensureViceHookOfflineConfig(in: modsDir)
+        return moved
     }
 
     /// Groups existing loose files in `mods/` into cleanly named folders under `mods/packs/<ModName>/`

@@ -10,7 +10,9 @@
 //! thread and submit straight-RGBA textures and textured/tinted triangles to bridge entry 35.
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use super::bridge::{Call, ModOverlayArgs};
 
@@ -50,6 +52,23 @@ struct Registered {
 }
 
 static HOOKS: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
+/// True when the last `submit()` drew at least one command (e.g. ViceMenu / toast is visible).
+/// When false (overlay idle / closed), `tick()` throttles to ~12.5 Hz (80 ms) so GDI/software
+/// overlay polling doesn't stall the Metal present thread every frame during gameplay.
+static LAST_SUBMIT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_TICK_US: AtomicU64 = AtomicU64::new(0);
+static LAST_REPORT_US: AtomicU64 = AtomicU64::new(0);
+static TICK_SUM_US: AtomicU64 = AtomicU64::new(0);
+static TICK_MAX_US: AtomicU64 = AtomicU64::new(0);
+static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+const IDLE_TICK_INTERVAL_US: u64 = 80_000;
+const REPORT_INTERVAL_US: u64 = 30_000_000;
+
+fn now_us() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
 
 fn metal_selected() -> bool {
     if super::made().is_some() {
@@ -91,9 +110,42 @@ pub(crate) fn tick(hwnd: usize, w: u32, h: u32) {
         }
         hooks.clone()
     };
+    let t0 = now_us();
+    if !LAST_SUBMIT_ACTIVE.load(Ordering::Acquire) {
+        let last = LAST_TICK_US.load(Ordering::Relaxed);
+        if last != 0 && t0.saturating_sub(last) < IDLE_TICK_INTERVAL_US {
+            return;
+        }
+    }
+    LAST_TICK_US.store(t0, Ordering::Relaxed);
+
     for hook in snapshot {
         // SAFETY: Callback and user pointer were supplied by the loaded mod via `winmac_overlay_register`.
         unsafe { (hook.cb)(hook.user as *mut c_void, hwnd as *mut c_void, w, h) };
+    }
+
+    let dt = now_us().saturating_sub(t0);
+    TICK_SUM_US.fetch_add(dt, Ordering::Relaxed);
+    TICK_MAX_US.fetch_max(dt, Ordering::Relaxed);
+    let n = TICK_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let last_rep = LAST_REPORT_US.load(Ordering::Relaxed);
+    if t0.saturating_sub(last_rep) >= REPORT_INTERVAL_US
+        && LAST_REPORT_US
+            .compare_exchange(last_rep, t0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let sum = TICK_SUM_US.swap(0, Ordering::Relaxed);
+        let peak = TICK_MAX_US.swap(0, Ordering::Relaxed);
+        let cnt = TICK_COUNT.swap(0, Ordering::Relaxed).max(n.min(1));
+        if cnt > 0 && (sum / cnt >= 1500 || peak >= 5000) {
+            tracing::info!(
+                ticks = cnt,
+                avg_ms = format_args!("{:.2}", (sum as f64 / cnt as f64) / 1000.0),
+                peak_ms = format_args!("{:.2}", peak as f64 / 1000.0),
+                active = LAST_SUBMIT_ACTIVE.load(Ordering::Relaxed),
+                "winmac_overlay: mod overlay tick timing (last 30s)"
+            );
+        }
     }
 }
 
@@ -122,6 +174,12 @@ pub fn destroy_texture(handle: u64) {
     if handle == 0 {
         return;
     }
+    let active = cmd_count > 0 && !cmds.is_null() && vtx_count > 0 && idx_count > 0;
+    let was_active = LAST_SUBMIT_ACTIVE.swap(active, Ordering::Release);
+    // When idle and already cleared, skip redundant bridge calls on every empty tick.
+    if !active && !was_active {
+        return;
+    }
     let Some(m) = super::made() else {
         return;
     };
@@ -145,6 +203,12 @@ pub fn submit(
     cmds: *const Cmd,
     cmd_count: u32,
 ) {
+    let active = cmd_count > 0 && !cmds.is_null() && vtx_count > 0 && idx_count > 0;
+    let was_active = LAST_SUBMIT_ACTIVE.swap(active, Ordering::Release);
+    // When idle and already cleared, skip redundant bridge calls on every empty tick.
+    if !active && !was_active {
+        return;
+    }
     let Some(m) = super::made() else {
         return;
     };

@@ -7,6 +7,7 @@ enum {
     MOD_OV_MAX_VTX = 65536,
     MOD_OV_MAX_IDX = 196608,
     MOD_OV_MAX_CMD = 512,
+    MOD_OV_RING_SLOTS = 3,
 };
 
 struct mod_ov_vert {
@@ -47,6 +48,14 @@ static id<MTLTexture> mod_ov_tex[MOD_OV_MAX_TEX];
 static uint32_t mod_ov_gen[MOD_OV_MAX_TEX];
 static uint32_t mod_ov_next_gen = 1;
 
+// Persistent triple-buffered vertex/index ring: avoids per-frame MTLBuffer creation
+// and Metal 4 residency set churn on the present thread.
+static id<MTLBuffer> mod_ov_vring[MOD_OV_RING_SLOTS];
+static id<MTLBuffer> mod_ov_iring[MOD_OV_RING_SLOTS];
+static size_t mod_ov_vcap[MOD_OV_RING_SLOTS];
+static size_t mod_ov_icap[MOD_OV_RING_SLOTS];
+static uint32_t mod_ov_ring_slot = 0;
+
 static id<MTLBuffer> mod_ov_vbuf;
 static id<MTLBuffer> mod_ov_ibuf;
 static uint32_t mod_ov_vtx_count;
@@ -55,6 +64,12 @@ static float mod_ov_vp_w, mod_ov_vp_h;
 static uint32_t mod_ov_cmd_count;
 static struct mod_ov_cmd mod_ov_cmds[MOD_OV_MAX_CMD];
 static _Atomic int mod_ov_active = 0;
+
+static size_t mod_ov_align_cap(size_t need, size_t min_cap)
+{
+    size_t cap = need < min_cap ? min_cap : need;
+    return (cap + 4095u) & ~(size_t)4095u;
+}
 
 static id<MTLTexture> mod_ov_lookup_locked(uint64_t handle)
 {
@@ -120,19 +135,14 @@ static NTSTATUS mod_overlay_call(void *p)
             os_unfair_lock_unlock(&mod_ov_lock);
             if (old) defer_unresident(old);
         } else if (a->op == 3) {
-            // Submit vertex/index/command list (cmd_count == 0 clears the overlay).
+            // Submit vertex/index/command list (cmd_count == 0 clears the overlay without churning buffers).
             if (a->count3 == 0 || !a->ptr3 || !a->ptr1 || !a->ptr2 || !a->count1 || !a->count2 || !device) {
-                id<MTLBuffer> old_v = nil, old_i = nil;
                 os_unfair_lock_lock(&mod_ov_lock);
-                old_v = mod_ov_vbuf; mod_ov_vbuf = nil;
-                old_i = mod_ov_ibuf; mod_ov_ibuf = nil;
                 mod_ov_vtx_count = 0;
                 mod_ov_idx_count = 0;
                 mod_ov_cmd_count = 0;
                 atomic_store_explicit(&mod_ov_active, 0, memory_order_release);
                 os_unfair_lock_unlock(&mod_ov_lock);
-                if (old_v) defer_unresident(old_v);
-                if (old_i) defer_unresident(old_i);
                 return 0;
             }
             uint32_t vc = a->count1 > MOD_OV_MAX_VTX ? MOD_OV_MAX_VTX : (uint32_t)a->count1;
@@ -146,20 +156,39 @@ static NTSTATUS mod_overlay_call(void *p)
 
             size_t vbytes = (size_t)vc * sizeof(struct mod_ov_vert);
             size_t ibytes = (size_t)ic * sizeof(uint16_t);
-            id<MTLBuffer> vb = [device newBufferWithBytes:(const void *)(uintptr_t)a->ptr1
-                                                   length:vbytes
-                                                  options:MTLResourceStorageModeShared];
-            id<MTLBuffer> ib = [device newBufferWithBytes:(const void *)(uintptr_t)a->ptr2
-                                                   length:ibytes
-                                                  options:MTLResourceStorageModeShared];
-            if (!vb || !ib) return 0;
-            make_resident(vb);
-            make_resident(ib);
+            uint32_t slot = mod_ov_ring_slot;
+            mod_ov_ring_slot = (slot + 1u) % MOD_OV_RING_SLOTS;
 
             id<MTLBuffer> old_v = nil, old_i = nil;
+            id<MTLBuffer> vb = mod_ov_vring[slot];
+            if (!vb || mod_ov_vcap[slot] < vbytes) {
+                size_t cap = mod_ov_align_cap(vbytes, 64u * 1024u);
+                id<MTLBuffer> fresh = [device newBufferWithLength:cap options:MTLResourceStorageModeShared];
+                if (!fresh) return 0;
+                make_resident(fresh);
+                old_v = vb;
+                vb = fresh;
+                mod_ov_vring[slot] = vb;
+                mod_ov_vcap[slot] = cap;
+            }
+            id<MTLBuffer> ib = mod_ov_iring[slot];
+            if (!ib || mod_ov_icap[slot] < ibytes) {
+                size_t cap = mod_ov_align_cap(ibytes, 32u * 1024u);
+                id<MTLBuffer> fresh = [device newBufferWithLength:cap options:MTLResourceStorageModeShared];
+                if (!fresh) return 0;
+                make_resident(fresh);
+                old_i = ib;
+                ib = fresh;
+                mod_ov_iring[slot] = ib;
+                mod_ov_icap[slot] = cap;
+            }
+
+            memcpy([vb contents], (const void *)(uintptr_t)a->ptr1, vbytes);
+            memcpy([ib contents], (const void *)(uintptr_t)a->ptr2, ibytes);
+
             os_unfair_lock_lock(&mod_ov_lock);
-            old_v = mod_ov_vbuf; mod_ov_vbuf = vb;
-            old_i = mod_ov_ibuf; mod_ov_ibuf = ib;
+            mod_ov_vbuf = vb;
+            mod_ov_ibuf = ib;
             mod_ov_vtx_count = vc;
             mod_ov_idx_count = ic;
             mod_ov_vp_w = vw;
