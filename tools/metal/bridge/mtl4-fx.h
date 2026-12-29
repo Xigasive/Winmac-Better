@@ -1081,7 +1081,11 @@ static BOOL present_mtl4_body_impl(
     int disp_bail_hold = 0;
 
     // Stage 1: offscreen FG interpolation / seeding on q4 (never blocks q4 on drawables).
-    if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok, 0)) {
+    if (__builtin_expect(fg_gpu_paused && mfx_fg_enabled, 0)) {
+        atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
+        if (fg_pass_capture_enabled()) fg_pass_reset_frame();
+        fg_need_reset = 1;
+    } else if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok, 0)) {
         int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
         if (fg_pass_capture_enabled()) {
             if (!has_snap && src && pipeline) has_snap = fg_pass_capture_mtl4(src, q4, frame_id);

@@ -312,15 +312,19 @@ struct SettingsPage: View {
                     // Frame generation (macOS 26+ only). Keep FG_OWN/FG_ALONE off on fanless or <=16 GB Macs
                     // because dedicated FG queues add 18-24 ms present stalls on 10-core M4 Air.
                     let useDedicatedFgQueue = fam >= 9 && ram >= 24 && !MacHardware.fanless
+                    let fgMaxGpuMs = (fam >= 10 || (fam >= 9 && ram >= 24 && !MacHardware.fanless)) ? "0" : "48"
                     if hasMacOS26 {
                         switches["WINMAC_METALFX_FG"] = "1"
                         switches["WINMAC_METALFX_FG_OWN"] = useDedicatedFgQueue ? "1" : "0"
                         switches["WINMAC_METALFX_FG_ALONE"] = useDedicatedFgQueue ? "1" : "0"
+                        switches["WINMAC_METALFX_FG_MAX_GPU_MS"] = fgMaxGpuMs
                     } else {
                         switches["WINMAC_METALFX_FG"] = "0"
                         switches["WINMAC_METALFX_FG_OWN"] = "0"
                         switches["WINMAC_METALFX_FG_ALONE"] = "0"
+                        switches["WINMAC_METALFX_FG_MAX_GPU_MS"] = nil
                     }
+                    switches["WINMAC_TEXTURE_BACK_EVERY"] = (ram <= 16 || fam <= 9) ? "4" : "2"
 
                     // Lossless GPU & CPU thermal optimizations (Barnes-Hut ambient, 2x2 wire resolve, cool Air sleep)
                     switches["WINMAC_METAL_AMBIENT_SMOOTH"] = "1"
@@ -425,6 +429,8 @@ struct SettingsPage: View {
                         "WINMAC_ELASTIC_CUT_MB": "512",
                         "WINMAC_FIDELITYFX_METALFX": "temporal",
                         "WINMAC_LOW_LATENCY": "balanced",
+                        "WINMAC_METALFX_FG_MAX_GPU_MS": hasMacOS26 ? "48" : nil,
+                        "WINMAC_TEXTURE_BACK_EVERY": "4",
                         "WINMAC_STEER_RAMP": "0",
                         "RAYS": "0",
                         "WINMAC_AMBIENT": "estimate",

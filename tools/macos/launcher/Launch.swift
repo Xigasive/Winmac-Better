@@ -19,6 +19,10 @@ struct Option: Identifiable {
         case "WINMAC_KEYMAP": "PC (default)"
         case "WINMAC_KEYS": "On (default)"
         case "WINMAC_WINE_RUNTIME": "Rosetta 2 (default)"
+        case "WINMAC_LOW_LATENCY": "Auto (Balanced on M1–M4)"
+        case "WINMAC_METALFX_FG_MAX_GPU_MS": "Auto (48 ms on M1–M4)"
+        case "WINMAC_METAL_GOVERNOR_GB": "Auto (9.5 GB on 16 GB Mac)"
+        case "WINMAC_TEXTURE_BACK_EVERY": "Auto (Every 4 on M1–M4)"
         default: "Default"
         }
     }
@@ -43,8 +47,8 @@ let quick = [
     Option("APP", "Game as its own app", "1:On|0:Off", "macOS turns Game Mode on for the game in full screen. Screen recording and agents can also select it by name. On native ARM64 Wine this needs a loader such as CrossOver Preview's.")
 ]
 let renderQuality = Option("UPSCALER_MODE", "Render quality",
-    "quality:Quality|" + (44...66).reversed().filter { $0 != 58 }.map { "\($0)%" }.joined(separator: "|"),
-    "Balanced (58%) is the default. Quality uses the game’s original render size. Below 58% runs faster and looks softer. At 2304 × 1440, 44% renders about as much as Balanced does at 1728 × 1080.")
+    "quality:Quality|" + (44...66).reversed().filter { $0 != 58 }.map { $0 == 50 ? "50%:50% (Performance)" : "\($0)%" }.joined(separator: "|"),
+    "Balanced (58%) is the default. 50% (Performance) cuts pixel-shader load ~26% for smoother driving on M1–M4 Air/base chips. Quality uses the game’s original render size.")
 // The "fsr4-" values are the launcher's own: the game gets the temporal path with WINMAC_FSR4 and WINMAC_FSR4_MODE
 // (tools/macos/fsr4). Unset is FSR 4 Lite on every Apple Silicon Mac (M1 to M4 run it on the port's slower kernels).
 // Where the optional FSR 4 bridge is not installed, or FSR 4 cannot start, MetalFX temporal upscales.
@@ -57,7 +61,8 @@ let display = [
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
     Option("METALFX_FG_FACTOR", "Frame generation multiplier", "2:2x|3:3x (Experimental)", "3x makes two frames between every two rendered ones (e.g. 30 → 90 fps) using Metal 4 FG settle. Measured on M5 Pro only; untested on M1–M4. Best on 120 Hz+ displays; adds ~10 ms latency and extra VRAM."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
-    Option("LOW_LATENCY", "Low-latency pacing", "0:Off|balanced:Balanced (2 frames)|1:Snappy (1 frame)|2:Ultra (0 queued)", "Caps GPU queue depth at present. Balanced (2 frames) overlaps CPU & GPU smoothly for higher FPS on Air/16 GB; Snappy (1 frame) minimizes input delay."),
+    Option("METALFX_FG_MAX_GPU_MS", "Pause FG under heavy GPU", "0:Off (always keep FG)|35:35 ms (strict)|42:42 ms|48:48 ms (balanced)|55:55 ms|65:65 ms", "Pauses generated frames automatically while smoothed GPU frame time exceeds this threshold (resumes at 85%), so frame generation never competes with real frames during heavy driving. Default 48 ms on M1–M4."),
+    Option("LOW_LATENCY", "Low-latency pacing", "0:Off|balanced:Balanced (2 frames)|1:Snappy (1 frame)|2:Ultra (0 queued)", "Caps GPU queue depth at present to stop CPU queue runaway and 500+ ms input lag. Balanced (2 frames, default on M1–M4) overlaps CPU & GPU smoothly; Snappy (1 frame) minimizes input delay."),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_QUIT_KEY", "Command-Q quits at once", "1:On|0:Off", "Ends the game immediately, like Force Quit. Unsaved progress is lost."),
@@ -121,6 +126,8 @@ let memoryOptions = [
     Option("METAL_TEX_MIP_DROP", "Texture levels to skip", "0|1|2|3", "Higher values save memory and soften textures."),
     Option("METAL_BUDGET_GB", "Metal budget (GB)", (4...48).map(String.init).joined(separator: "|")),
     Option("METAL_GOVERNOR", "Release unused textures"),
+    Option("METAL_GOVERNOR_GB", "Metal governor cap (GB)", "0:Auto|7:7 GB|8:8 GB|9:9 GB|10:10 GB|11:11 GB|12:12 GB|14:14 GB|16:16 GB|20:20 GB|24:24 GB", "Sets the memory governor's ceiling in GiB. Auto caps 16 GB Macs at 9.5 GiB (8.91 GiB target) so normal city play never thrashes while leaving headroom for macOS. Raise on 24–64 GB Macs or leave on Auto."),
+    Option("TEXTURE_BACK_EVERY", "Water copy-back interval", "1:Every frame (original)|2:Every 2 frames|3:Every 3 frames|4:Every 4 frames (fast)|6:Every 6 frames", "Copies steady-state water textures back to the CPU once every N frames (first sight is always immediate). Higher values cut GPU blit and CPU tiling overhead during driving near water."),
     Option("METAL_NO_APP_NAP", "Prevent App Nap"),
     Option("NO_YIELD_TO_ZERO", "Fast thread yield", "1:On|0:Off", "Sets PTHREAD_YIELD_TO_ZERO=0 so macOS sched_yield() does not drop thread priority to zero under CPU load. Choose Off to restore macOS default."),
     Option("METAL_NO_CACHE", "Bypass shader cache"),
@@ -594,7 +601,7 @@ struct Settings {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
         }
         if values["WINMAC_METALFX_FG"] == "0" {
-            options.removeAll { ["WINMAC_METALFX_FG_FACTOR", "WINMAC_METALFX_FG_CLEAN"].contains($0.id) }
+            options.removeAll { ["WINMAC_METALFX_FG_FACTOR", "WINMAC_METALFX_FG_CLEAN", "WINMAC_METALFX_FG_MAX_GPU_MS"].contains($0.id) }
         }
         return options
     }

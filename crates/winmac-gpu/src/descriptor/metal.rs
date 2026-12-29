@@ -555,7 +555,7 @@ fn placed_cache_on() -> bool {
     })
 }
 
-const PLACED_CACHE_CAP: usize = 2048;
+const PLACED_CACHE_CAP: usize = 4096;
 
 /// One shard of [`PLACED_CACHE`]: its entries, and the size past which
 /// the next insert walks them for evicted owners.

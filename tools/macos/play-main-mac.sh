@@ -536,6 +536,16 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_PLACED_CACHE 1
   d WINMAC_METAL_AMORTIZE_VIEW_PRUNE 1
   d WINMAC_METAL_CLEAN_VERIFY 1
+  # GPU-queue pacing, heavy-load FG auto-pause, and water readback cadence on Apple family 7-9 (M1-M4):
+  # prevents CPU queue runaway (>400 ms ahead of GPU / >500 ms input lag) and FG GPU contention during dense driving.
+  # Any user setting in WinMac.app or the environment overrides these defaults.
+  case "$fg_family" in
+    1007|1008|1009)
+      d WINMAC_LOW_LATENCY balanced
+      d WINMAC_METALFX_FG_MAX_GPU_MS 48
+      d WINMAC_TEXTURE_BACK_EVERY 4
+      ;;
+  esac
   # Metal 4 texture view pools (macOS 26+): places shader-only views in MTLTextureViewPool instead of
   # allocating/retaining an Obj-C MTLTexture object per view (falls back to objects automatically if unsupported).
   case "$fg_family" in

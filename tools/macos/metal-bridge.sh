@@ -407,6 +407,48 @@ static double spacing_gpu(void)
     last = now;
     return smooth;
 }
+// WINMAC_METALFX_FG_MAX_GPU_MS: pause frame generation automatically when smoothed GPU frame time
+// exceeds the threshold (ms), resuming with 15% hysteresis so FG never competes with real frames
+// on saturated GPUs (e.g. 10-core M1-M4 Air during dense driving). 0 = disabled.
+static double fg_max_gpu_ms_limit(void)
+{
+    static dispatch_once_t once;
+    static double limit;
+    dispatch_once(&once, ^{
+        const char *v = getenv("WINMAC_METALFX_FG_MAX_GPU_MS");
+        if (v && *v) {
+            double n = atof(v);
+            if (n >= 15.0) limit = fmin(n, 200.0);
+        }
+        if (limit > 0.0) {
+            fprintf(stderr, "winmac_metal: WINMAC_METALFX_FG_MAX_GPU_MS=%.0f: pausing FG while GPU > %.0f ms (resumes < %.0f ms)\n",
+                    limit, limit, limit * 0.85);
+        }
+    });
+    return limit;
+}
+static int fg_gpu_paused; // presenting thread
+static int fg_gpu_overload_tick(void)
+{
+    double limit = fg_max_gpu_ms_limit();
+    if (limit <= 0.0) { fg_gpu_paused = 0; return 0; }
+    static u64 last;
+    static double smooth_ms;
+    u64 now = gpu_word ? atomic_load_explicit(gpu_word, memory_order_relaxed) : 0;
+    if (now > last && now - last < 250000000ull) {
+        double ms = (double)(now - last) * 1e-6;
+        smooth_ms = smooth_ms > 0.0 ? 0.85 * smooth_ms + 0.15 * ms : ms;
+    }
+    last = now;
+    if (!fg_gpu_paused && smooth_ms > limit) {
+        fg_gpu_paused = 1;
+        fprintf(stderr, "winmac_metal: FG paused while GPU > %.0f ms (smoothed %.1f ms)\n", limit, smooth_ms);
+    } else if (fg_gpu_paused && smooth_ms > 0.0 && smooth_ms < limit * 0.85) {
+        fg_gpu_paused = 0;
+        fprintf(stderr, "winmac_metal: FG resumed (smoothed GPU %.1f ms)\n", smooth_ms);
+    }
+    return fg_gpu_paused;
+}
 static os_unfair_lock spacing_lock = OS_UNFAIR_LOCK_INIT;
 static BOOL spacing_enabled(void)
 {
@@ -2415,13 +2457,14 @@ static NTSTATUS present(void *p)
         if (a->refit) fit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
-        int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
+        int fg_paused = fg_gpu_overload_tick();
+        int want_fg = (!fg_paused && mfx_fg_enabled && mfx_fg_ok && a->texture
                        && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                            || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         u64 before_fg = pace_on() ? now_ns() : 0;
         // Three pictures a frame are drawn into textures, and a thread of their own takes the drawables (fg-triple.h).
-        BOOL triple = fg3_on() && mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
+        BOOL triple = !fg_paused && fg3_on() && mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
             && mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on();
         if (!triple) fg3_drain();
         int set3 = triple ? fg3_take() : -1;
@@ -2523,7 +2566,7 @@ static NTSTATUS present(void *p)
         int fg_paced_real = 0, fg_bailed = 0;
         double fg_pace_dt = 0.0;
         id<MTLTexture> fg_seed_dst = nil;
-        if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok, 0)) {
+        if (__builtin_expect(!fg_gpu_paused && mfx_fg_enabled && mfx_fg_ok, 0)) {
             int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
             if (fg_pass_capture_enabled()) {
                 if (!has_snap && src && pipeline) has_snap = fg_pass_capture_m3(src);
