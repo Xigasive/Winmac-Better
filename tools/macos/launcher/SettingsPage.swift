@@ -804,13 +804,44 @@ struct SettingsPage: View {
         case .effects:
             note("Turning an effect off leaves it out of the shaders that make it. The next start prepares those few shaders again.")
         case .speed:
-            Panel {
-                Text("Prepare shaders now").font(.headline)
-                Text("The game makes most shaders while you play, which can stutter in new places. Preparing them first avoids that. All takes much longer than Recent, which covers what you met in earlier sessions. Your settings stay as they are.")
-                    .foregroundStyle(.secondary).wraps()
-                HStack {
+            Panel(spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: "flame.fill").font(.title3).foregroundStyle(mint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Prepare shaders & clean pipeline cache").font(.headline)
+                        Text("Pre-building shaders avoids in-game stutter. If startup ever slows down on “loading pipeline cache”, clearing old .metallib shards removes bloated multi-GB archives while keeping all translated IR files.")
+                            .font(.callout).foregroundStyle(.secondary).wraps()
+                    }
+                }
+                let shardStats = Self.metalShardStats()
+                if shardStats.count > 0 {
+                    HStack(spacing: 8) {
+                        Tag("\(shardStats.count) .metallib shards", color: shardStats.count > 80 ? warning : mint)
+                        Tag(ByteCountFormatter.string(fromByteCount: shardStats.bytes, countStyle: .file),
+                            color: shardStats.bytes > 2_000_000_000 ? warning : .secondary)
+                        if shardStats.count > 80 {
+                            Text("Many shards can slow startup on USB SSDs.")
+                                .font(.caption).foregroundStyle(warning)
+                        }
+                        Spacer()
+                    }
+                }
+                FlowLayout(spacing: 8, lineSpacing: 8) {
                     Button("Prepare recent") { s.start(prepareRecent: true); if s.running { open(.log) } }
+                        .buttonStyle(QuickChip())
                     Button("Prepare all") { s.start(prewarmMode: "pipelines"); if s.running { open(.log) } }
+                        .buttonStyle(QuickChip())
+                    if shardStats.count > 0 {
+                        Button {
+                            let removed = Self.clearMetalPipelineShards()
+                            cacheRefresh += 1
+                            tuneNote = "Cleared \(removed.count) old .metallib shard(s) (\(ByteCountFormatter.string(fromByteCount: removed.bytes, countStyle: .file))) while keeping all translated IR files."
+                        } label: {
+                            Label("Clear Old Shards (Keep IR)", systemImage: "trash")
+                        }
+                        .buttonStyle(QuickChip())
+                        .help("Deletes bloated pipelines-*.metallib files across Wine prefixes while keeping the ir/ shader folder intact")
+                    }
                 }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
             }
         case .game:
@@ -922,6 +953,53 @@ struct SettingsPage: View {
                 }
             }
         }
+    }
+
+    private static func metalShardURLs() -> [URL] {
+        let localFm = FileManager.default
+        let prefixes = ["wineprefix-play", "wineprefix-arm64-play", "wineprefix-arm64-play-crossarch"]
+        var out: [URL] = []
+        for pref in prefixes {
+            let usersDir = root.appendingPathComponent("target/\(pref)/drive_c/users")
+            guard let users = try? localFm.contentsOfDirectory(at: usersDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+            for u in users {
+                let metalDir = u.appendingPathComponent("AppData/Local/winmac/cache/metal")
+                guard let caches = try? localFm.contentsOfDirectory(at: metalDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+                for c in caches {
+                    guard let files = try? localFm.contentsOfDirectory(at: c, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
+                    for f in files where f.lastPathComponent.hasPrefix("pipelines") && f.pathExtension == "metallib" {
+                        out.append(f)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private static func metalShardStats() -> (count: Int, bytes: Int64) {
+        let urls = metalShardURLs()
+        var total: Int64 = 0
+        for u in urls {
+            if let sz = try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                total += Int64(sz)
+            }
+        }
+        return (urls.count, total)
+    }
+
+    private static func clearMetalPipelineShards() -> (count: Int, bytes: Int64) {
+        let urls = metalShardURLs()
+        var count = 0
+        var bytes: Int64 = 0
+        let localFm = FileManager.default
+        for u in urls {
+            let sz = Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            if (try? localFm.removeItem(at: u)) != nil {
+                count += 1
+                bytes += sz
+            }
+        }
+        return (count, bytes)
     }
 
     private func note(_ text: String) -> some View { Text(text).font(.callout).foregroundStyle(.secondary).wraps() }

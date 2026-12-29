@@ -870,26 +870,72 @@ static void init_cache(const char *given, BOOL archive_write)
                     dispatch_queue_attr_t cqa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, qos, 0);
                     archive_save_queue = dispatch_queue_create("winmac.metal.archive_save", cqa);
                 }
-                u64 total_loaded4 = 0, refused4 = 0;
+                u64 total_shards_all = 0;
+                for (int kind = 0; kind < ARCHIVE_KINDS; kind++) total_shards_all += (u64)found_n[kind];
+                uint64_t t_cache_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                __block _Atomic u64 done_all = 0;
+                __block _Atomic u64 total_loaded4 = 0;
+                __block _Atomic u64 refused4 = 0;
+                dispatch_queue_t load_q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                if (total_shards_all >= 20) {
+                    fprintf(stderr, "winmac_metal: loading pipeline cache 0/%llu shards...\n",
+                            (unsigned long long)total_shards_all);
+                }
                 for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
-                    if (found_n[kind] > 1) {
-                        qsort(found_shards[kind], (size_t)found_n[kind], sizeof(struct archive_shard_entry), cmp_shard_size_desc);
+                    int count = found_n[kind];
+                    if (count > 1) {
+                        qsort(found_shards[kind], (size_t)count, sizeof(struct archive_shard_entry), cmp_shard_size_desc);
                     }
-                    NSMutableArray *loaded4 = [NSMutableArray new];
-                    for (int i = 0; i < found_n[kind]; i++) {
-                        NSString *p = archive_shard_path(kind, found_shards[kind][i].idx);
-                        err = nil;
-                        id<MTL4Archive> a = [device newArchiveWithURL:[NSURL fileURLWithPath:p] error:&err];
+                    struct archive_shard_entry *entries = found_shards[kind];
+                    CFTypeRef *slots = count > 0 ? calloc((size_t)count, sizeof(CFTypeRef)) : NULL;
+                    if (slots && count > 1) {
+                        dispatch_apply((size_t)count, load_q, ^(size_t i) {
+                            @autoreleasepool {
+                                NSString *p = archive_shard_path(kind, entries[i].idx);
+                                NSError *lerr = nil;
+                                id<MTL4Archive> a = [device newArchiveWithURL:[NSURL fileURLWithPath:p] error:&lerr];
+                                if (a) {
+                                    slots[i] = CFBridgingRetain(a);
+                                    atomic_fetch_add(&archive_shards_loaded, 1);
+                                    atomic_fetch_add(&total_loaded4, 1);
+                                } else {
+                                    if (external_cache_path(p)) unlink(p.UTF8String);
+                                    atomic_fetch_add(&refused4, 1);
+                                    fprintf(stderr, "winmac_metal: binary archive %s reload failed (%s), removed\n",
+                                            p.lastPathComponent.UTF8String ?: "?", lerr.localizedDescription.UTF8String ?: "?");
+                                }
+                                u64 done = atomic_fetch_add(&done_all, 1) + 1;
+                                if (total_shards_all >= 20 && (done % 25 == 0 || done == total_shards_all)) {
+                                    fprintf(stderr, "winmac_metal: loading pipeline cache %llu/%llu shards...\n",
+                                            (unsigned long long)done, (unsigned long long)total_shards_all);
+                                }
+                            }
+                        });
+                    } else if (slots && count == 1) {
+                        NSString *p = archive_shard_path(kind, entries[0].idx);
+                        NSError *lerr = nil;
+                        id<MTL4Archive> a = [device newArchiveWithURL:[NSURL fileURLWithPath:p] error:&lerr];
                         if (a) {
-                            [loaded4 addObject:a];
+                            slots[0] = CFBridgingRetain(a);
                             atomic_fetch_add(&archive_shards_loaded, 1);
-                            total_loaded4++;
+                            atomic_fetch_add(&total_loaded4, 1);
                         } else {
                             if (external_cache_path(p)) unlink(p.UTF8String);
-                            refused4++;
+                            atomic_fetch_add(&refused4, 1);
                             fprintf(stderr, "winmac_metal: binary archive %s reload failed (%s), removed\n",
-                                    p.lastPathComponent.UTF8String ?: "?", err.localizedDescription.UTF8String ?: "?");
+                                    p.lastPathComponent.UTF8String ?: "?", lerr.localizedDescription.UTF8String ?: "?");
                         }
+                        atomic_fetch_add(&done_all, 1);
+                    }
+                    NSMutableArray *loaded4 = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+                    if (slots) {
+                        for (int i = 0; i < count; i++) {
+                            if (slots[i]) {
+                                id<MTL4Archive> a = CFBridgingRelease(slots[i]);
+                                if (a) [loaded4 addObject:a];
+                            }
+                        }
+                        free(slots);
                     }
                     free(found_shards[kind]);
                     found_shards[kind] = NULL;
@@ -904,9 +950,12 @@ static void init_cache(const char *given, BOOL archive_write)
                     for (int kind = 0; kind < ARCHIVE_KINDS; kind++) [all addObjectsFromArray:read_mtl4_archives_by_kind[kind]];
                     read_mtl4_archives_by_kind[0] = [all copy];
                 }
-                fprintf(stderr, "winmac_metal: shader cache %s (compiler=metal4, %llu shards read%s, req_tpg=%d)\n",
-                        root.UTF8String ?: "?", (unsigned long long)total_loaded4,
-                        refused4 ? ", stale removed" : "", req_tpg_enabled());
+                double load_ms = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_cache_start) / 1e6;
+                u64 loaded_n = atomic_load(&total_loaded4);
+                u64 refused_n = atomic_load(&refused4);
+                fprintf(stderr, "winmac_metal: shader cache %s (compiler=metal4, %llu shards read in %.0f ms%s, req_tpg=%d)\n",
+                        root.UTF8String ?: "?", (unsigned long long)loaded_n, load_ms,
+                        refused_n ? ", stale removed" : "", req_tpg_enabled());
                 return;
             }
             mtl4_compiler_active = 0;

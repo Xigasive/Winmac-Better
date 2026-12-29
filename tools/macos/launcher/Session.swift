@@ -163,6 +163,16 @@ struct LaunchProgress: Equatable {
                 if fraction < 0.76 { fraction = 0.76 }
                 stage = "Loading mods (\(loadedMods))…"
                 detail = "\(loadedMods) plugin\(loadedMods == 1 ? "" : "s") loaded cleanly"
+            } else if line.contains("loading pipeline cache ") && line.contains(" shards") {
+                // Parse e.g. "winmac_metal: loading pipeline cache 50/236 shards..."
+                let nums = line.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+                if nums.count >= 2 {
+                    let done = nums[0], total = max(nums[1], 1)
+                    let frac = Double(done) / Double(total)
+                    fraction = max(fraction, 0.78 + frac * 0.10)
+                    stage = "Loading Metal cache (\(done)/\(total))…"
+                    detail = "Parallel-loading Metal 4 pipeline archives"
+                }
             } else if line.contains("WINMAC_GPU=metal:") || line.contains("winmac_metal: App Nap off") || line.contains("FidelityFX: Apple's MetalFX") {
                 if fraction < 0.88 { fraction = 0.88 }
                 stage = "Initializing Metal renderer…"
