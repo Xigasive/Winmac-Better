@@ -174,12 +174,6 @@ pub fn destroy_texture(handle: u64) {
     if handle == 0 {
         return;
     }
-    let active = cmd_count > 0 && !cmds.is_null() && vtx_count > 0 && idx_count > 0;
-    let was_active = LAST_SUBMIT_ACTIVE.swap(active, Ordering::Release);
-    // When idle and already cleared, skip redundant bridge calls on every empty tick.
-    if !active && !was_active {
-        return;
-    }
     let Some(m) = super::made() else {
         return;
     };
