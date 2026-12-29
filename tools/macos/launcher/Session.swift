@@ -932,6 +932,12 @@ final class Session: ObservableObject {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
+        if settings.modsEnabled, let shimsDir = ModPEPatcher.bundledShimsDirectory(winmacRoot: root) {
+            let modsDir = settings.modsDir.isEmpty
+                ? root.appendingPathComponent("mods", isDirectory: true)
+                : URL(fileURLWithPath: settings.modsDir, isDirectory: true)
+            ModPEPatcher.syncBundledShimsIfPresent(in: modsDir, shimsDir: shimsDir)
+        }
         run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode), setup: false)
     }
 

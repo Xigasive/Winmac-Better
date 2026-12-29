@@ -198,6 +198,22 @@ enum ModPEPatcher {
         return copied
     }
 
+    /// Auto-refreshes bundled shims already deployed in `mods/` when WinMac.app ships a newer build
+    /// (for example the lock-free `wm_arm64_guard.dll` deadlock fix).
+    static func syncBundledShimsIfPresent(in modsDir: URL, shimsDir: URL) {
+        let fm = FileManager.default
+        for shim in [guardShimName, winhttpShimName] {
+            let src = shimsDir.appendingPathComponent(shim)
+            let dst = modsDir.appendingPathComponent(shim)
+            guard fm.fileExists(atPath: src.path), fm.fileExists(atPath: dst.path) else { continue }
+            guard let srcData = try? Data(contentsOf: src),
+                  let dstData = try? Data(contentsOf: dst),
+                  srcData != dstData else { continue }
+            try? fm.removeItem(at: dst)
+            try? fm.copyItem(at: src, to: dst)
+        }
+    }
+
     // MARK: - Low-level LE helpers
 
     private static func u16(_ d: Data, _ off: Int) -> UInt16? {

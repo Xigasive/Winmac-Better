@@ -46,6 +46,15 @@ cat > "$tmp/wm_arm64_guard.c" << 'EOF'
 // to prevent x86_64 inline hooks from overwriting ARM64 code (0xc000001d),
 // while allowing VirtualProtect on pure x86_64 game modules and redirecting
 // dynamic LoadLibrary("winhttp.dll") to wm_winhttp_stub.dll.
+//
+// CRITICAL DEADLOCK SAFETY:
+// Hook engines such as MinHook call VirtualProtect() INSIDE Freeze(), while
+// every other Windows thread in the process has been suspended via SuspendThread().
+// Therefore SafeVirtualProtect / SafeVirtualProtectEx MUST NEVER acquire ANY
+// user-mode lock (no LdrLockLoaderLock via GetModuleFileName, no CRT/heap locks
+// via snprintf/malloc, no CriticalSection, no CreateFileW). All logging is
+// pushed into a wait-free atomic ring buffer and flushed asynchronously by a
+// background thread outside Freeze().
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -53,37 +62,119 @@ cat > "$tmp/wm_arm64_guard.c" << 'EOF'
 #include <stdio.h>
 #include <string.h>
 
-static HMODULE g_self = NULL;
-static CRITICAL_SECTION g_logLock;
-static int g_logLockReady = 0;
+enum {
+    GUARD_RING_CAP = 64,
+    LOG_KIND_ACTIVE = 1,
+    LOG_KIND_VP = 2,
+    LOG_KIND_VPEX = 3,
+    LOG_KIND_LL_A = 4,
+    LOG_KIND_LL_W = 5,
+    LOG_KIND_LLEX_A = 6,
+    LOG_KIND_LLEX_W = 7
+};
 
-static void guard_log_line(const char* msg) {
-    if (!g_logLockReady) return;
-    EnterCriticalSection(&g_logLock);
-    wchar_t path[MAX_PATH] = {0};
-    if (g_self && GetModuleFileNameW(g_self, path, MAX_PATH) > 0) {
-        wchar_t* slash = wcsrchr(path, L'\\');
-        if (slash) {
-            wcscpy(slash + 1, L"arm64_guard.log");
-            HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                   NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (f != INVALID_HANDLE_VALUE) {
-                SYSTEMTIME st;
-                GetLocalTime(&st);
-                char buf[768];
-                int n = snprintf(buf, sizeof(buf), "[%02u:%02u:%02u.%03u] %s\r\n",
-                                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
-                if (n > 0) {
-                    DWORD written = 0;
-                    WriteFile(f, buf, (DWORD)n, &written, NULL);
-                }
-                CloseHandle(f);
-            }
-        }
+typedef struct {
+    volatile LONG state; // 0=free, 3=writing, 1=ready, 2=reading
+    LONG kind;
+    uintptr_t modBase;
+    uintptr_t rva;
+} GuardLogEntry;
+
+static HMODULE g_self = NULL;
+static wchar_t g_logPath[MAX_PATH] = {0};
+static GuardLogEntry g_ring[GUARD_RING_CAP];
+static volatile LONG g_ringHead = 0;
+static volatile LONG g_stopping = 0;
+static HANDLE g_logThread = NULL;
+
+// Wait-free, lock-free, SuspendThread-safe event enqueue.
+static void guard_ring_push(LONG kind, uintptr_t modBase, uintptr_t rva) {
+    ULONG idx = (ULONG)(InterlockedIncrement(&g_ringHead) - 1) % GUARD_RING_CAP;
+    GuardLogEntry* e = &g_ring[idx];
+    if (InterlockedCompareExchange(&e->state, 3, 0) == 0) {
+        e->kind = kind;
+        e->modBase = modBase;
+        e->rva = rva;
+        InterlockedExchange(&e->state, 1);
     }
-    LeaveCriticalSection(&g_logLock);
 }
 
+static void write_log_line(const char* msg) {
+    if (!g_logPath[0]) return;
+    HANDLE f = CreateFileW(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        char buf[768];
+        int n = snprintf(buf, sizeof(buf), "[%02u:%02u:%02u.%03u] %s\r\n",
+                         st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
+        if (n > 0) {
+            DWORD written = 0;
+            WriteFile(f, buf, (DWORD)n, &written, NULL);
+        }
+        CloseHandle(f);
+    }
+}
+
+static void resolve_mod_basename(uintptr_t modBase, char* out, size_t cap) {
+    char full[MAX_PATH] = {0};
+    DWORD len = modBase ? GetModuleFileNameA((HMODULE)modBase, full, MAX_PATH) : 0;
+    const char* base = full;
+    if (len > 0) {
+        const char* s1 = strrchr(full, '\\');
+        const char* s2 = strrchr(full, '/');
+        if (s1 && s1 + 1 > base) base = s1 + 1;
+        if (s2 && s2 + 1 > base) base = s2 + 1;
+    } else {
+        base = "<unknown>";
+    }
+    snprintf(out, cap, "%s", base);
+}
+
+static void drain_ring_once(void) {
+    for (int i = 0; i < GUARD_RING_CAP; i++) {
+        GuardLogEntry* e = &g_ring[i];
+        if (InterlockedCompareExchange(&e->state, 2, 1) != 1) continue;
+        LONG kind = e->kind;
+        uintptr_t modBase = e->modBase;
+        uintptr_t rva = e->rva;
+        InterlockedExchange(&e->state, 0);
+
+        char msg[320];
+        if (kind == LOG_KIND_ACTIVE) {
+            write_log_line("arm64_guard: shim active (lock-free; protecting ARM64EC Wine modules from x86_64 inline hooks)");
+        } else if (kind == LOG_KIND_VP || kind == LOG_KIND_VPEX) {
+            char modName[128] = {0};
+            resolve_mod_basename(modBase, modName, sizeof(modName));
+            snprintf(msg, sizeof(msg),
+                     "arm64_guard: blocked %s on ARM64EC module %s+0x%llx (prevents 0xc000001d)",
+                     kind == LOG_KIND_VP ? "VirtualProtect" : "VirtualProtectEx",
+                     modName, (unsigned long long)rva);
+            write_log_line(msg);
+        } else if (kind == LOG_KIND_LL_A) {
+            write_log_line("arm64_guard: redirected LoadLibraryA(winhttp.dll) -> wm_winhttp_stub.dll");
+        } else if (kind == LOG_KIND_LL_W) {
+            write_log_line("arm64_guard: redirected LoadLibraryW(winhttp.dll) -> wm_winhttp_stub.dll");
+        } else if (kind == LOG_KIND_LLEX_A) {
+            write_log_line("arm64_guard: redirected LoadLibraryExA(winhttp.dll) -> wm_winhttp_stub.dll");
+        } else if (kind == LOG_KIND_LLEX_W) {
+            write_log_line("arm64_guard: redirected LoadLibraryExW(winhttp.dll) -> wm_winhttp_stub.dll");
+        }
+    }
+}
+
+static DWORD WINAPI guard_log_thread_proc(LPVOID param) {
+    (void)param;
+    while (!InterlockedCompareExchange(&g_stopping, 0, 0)) {
+        drain_ring_once();
+        Sleep(40);
+    }
+    drain_ring_once();
+    return 0;
+}
+
+// Pure memory inspection of a mapped PE image — zero locks, zero syscalls.
 static int module_is_arm64ec(HMODULE mod) {
     if (!mod) return 0;
     const uint8_t* base = (const uint8_t*)mod;
@@ -99,7 +190,9 @@ static int module_is_arm64ec(HMODULE mod) {
         if (nt64->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
             const IMAGE_DATA_DIRECTORY* dir =
                 &nt64->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
-            if (dir->VirtualAddress && dir->Size >= 0xD0) {
+            if (dir->VirtualAddress && dir->Size >= 0xD0 &&
+                dir->VirtualAddress < nt64->OptionalHeader.SizeOfImage)
+            {
                 const uint8_t* lc = base + dir->VirtualAddress;
                 uint32_t lcSize = *(const uint32_t*)lc;
                 if (lcSize >= 0xD0) {
@@ -112,27 +205,15 @@ static int module_is_arm64ec(HMODULE mod) {
     return 0;
 }
 
-static int addr_is_arm64ec(LPCVOID addr, char* modNameOut, size_t modCap, uintptr_t* rvaOut) {
+// Lock-free check: uses only NtQueryVirtualMemory (VirtualQuery) + direct PE header reads.
+static int addr_is_arm64ec_lockfree(LPCVOID addr, uintptr_t* baseOut, uintptr_t* rvaOut) {
     if (!addr) return 0;
     MEMORY_BASIC_INFORMATION mbi;
-    if (!VirtualQuery(addr, &mbi, sizeof(mbi)) || !mbi.AllocationBase) return 0;
-    HMODULE mod = (HMODULE)mbi.AllocationBase;
-    if (!module_is_arm64ec(mod)) return 0;
+    if (!VirtualQuery(addr, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE || !mbi.AllocationBase) return 0;
+    if (!module_is_arm64ec((HMODULE)mbi.AllocationBase)) return 0;
+    if (baseOut) *baseOut = (uintptr_t)mbi.AllocationBase;
     if (rvaOut) *rvaOut = (uintptr_t)addr - (uintptr_t)mbi.AllocationBase;
-    if (modNameOut && modCap > 0) {
-        char full[MAX_PATH] = {0};
-        DWORD len = GetModuleFileNameA(mod, full, MAX_PATH);
-        const char* base = full;
-        if (len > 0) {
-            const char* s1 = strrchr(full, '\\');
-            const char* s2 = strrchr(full, '/');
-            if (s1 && s1 + 1 > base) base = s1 + 1;
-            if (s2 && s2 + 1 > base) base = s2 + 1;
-        } else {
-            base = "<unknown>";
-        }
-        snprintf(modNameOut, modCap, "%s", base);
-    }
     return 1;
 }
 
@@ -179,14 +260,10 @@ __declspec(dllexport) BOOL WINAPI SafeVirtualProtect(
     LPVOID lpAddress, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect)
 {
     if (protect_requests_write(flNewProtect)) {
-        char modName[128] = {0};
+        uintptr_t modBase = 0;
         uintptr_t rva = 0;
-        if (addr_is_arm64ec(lpAddress, modName, sizeof(modName), &rva)) {
-            char msg[320];
-            snprintf(msg, sizeof(msg),
-                     "arm64_guard: blocked VirtualProtect on ARM64EC module %s+0x%llx (prevents 0xc000001d)",
-                     modName, (unsigned long long)rva);
-            guard_log_line(msg);
+        if (addr_is_arm64ec_lockfree(lpAddress, &modBase, &rva)) {
+            guard_ring_push(LOG_KIND_VP, modBase, rva);
             SetLastError(ERROR_ACCESS_DENIED);
             return FALSE;
         }
@@ -197,17 +274,13 @@ __declspec(dllexport) BOOL WINAPI SafeVirtualProtect(
 __declspec(dllexport) BOOL WINAPI SafeVirtualProtectEx(
     HANDLE hProcess, LPVOID lpAddress, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect)
 {
-    if ((hProcess == GetCurrentProcess() || GetProcessId(hProcess) == GetCurrentProcessId()) &&
-        protect_requests_write(flNewProtect))
+    if (protect_requests_write(flNewProtect) &&
+        (hProcess == GetCurrentProcess() || GetProcessId(hProcess) == GetCurrentProcessId()))
     {
-        char modName[128] = {0};
+        uintptr_t modBase = 0;
         uintptr_t rva = 0;
-        if (addr_is_arm64ec(lpAddress, modName, sizeof(modName), &rva)) {
-            char msg[320];
-            snprintf(msg, sizeof(msg),
-                     "arm64_guard: blocked VirtualProtectEx on ARM64EC module %s+0x%llx (prevents 0xc000001d)",
-                     modName, (unsigned long long)rva);
-            guard_log_line(msg);
+        if (addr_is_arm64ec_lockfree(lpAddress, &modBase, &rva)) {
+            guard_ring_push(LOG_KIND_VPEX, modBase, rva);
             SetLastError(ERROR_ACCESS_DENIED);
             return FALSE;
         }
@@ -217,7 +290,7 @@ __declspec(dllexport) BOOL WINAPI SafeVirtualProtectEx(
 
 __declspec(dllexport) HMODULE WINAPI SafeLoadLibraryA(LPCSTR lpLibFileName) {
     if (is_winhttp_name_a(lpLibFileName)) {
-        guard_log_line("arm64_guard: redirected LoadLibraryA(winhttp.dll) -> wm_winhttp_stub.dll");
+        guard_ring_push(LOG_KIND_LL_A, 0, 0);
         return load_winhttp_stub();
     }
     return LoadLibraryA(lpLibFileName);
@@ -225,7 +298,7 @@ __declspec(dllexport) HMODULE WINAPI SafeLoadLibraryA(LPCSTR lpLibFileName) {
 
 __declspec(dllexport) HMODULE WINAPI SafeLoadLibraryW(LPCWSTR lpLibFileName) {
     if (is_winhttp_name_w(lpLibFileName)) {
-        guard_log_line("arm64_guard: redirected LoadLibraryW(winhttp.dll) -> wm_winhttp_stub.dll");
+        guard_ring_push(LOG_KIND_LL_W, 0, 0);
         return load_winhttp_stub();
     }
     return LoadLibraryW(lpLibFileName);
@@ -233,7 +306,7 @@ __declspec(dllexport) HMODULE WINAPI SafeLoadLibraryW(LPCWSTR lpLibFileName) {
 
 __declspec(dllexport) HMODULE WINAPI SafeLoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
     if (is_winhttp_name_a(lpLibFileName)) {
-        guard_log_line("arm64_guard: redirected LoadLibraryExA(winhttp.dll) -> wm_winhttp_stub.dll");
+        guard_ring_push(LOG_KIND_LLEX_A, 0, 0);
         return load_winhttp_stub();
     }
     return LoadLibraryExA(lpLibFileName, hFile, dwFlags);
@@ -241,7 +314,7 @@ __declspec(dllexport) HMODULE WINAPI SafeLoadLibraryExA(LPCSTR lpLibFileName, HA
 
 __declspec(dllexport) HMODULE WINAPI SafeLoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
     if (is_winhttp_name_w(lpLibFileName)) {
-        guard_log_line("arm64_guard: redirected LoadLibraryExW(winhttp.dll) -> wm_winhttp_stub.dll");
+        guard_ring_push(LOG_KIND_LLEX_W, 0, 0);
         return load_winhttp_stub();
     }
     return LoadLibraryExW(lpLibFileName, hFile, dwFlags);
@@ -252,12 +325,22 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self = hinst;
         DisableThreadLibraryCalls(hinst);
-        InitializeCriticalSection(&g_logLock);
-        g_logLockReady = 1;
-        guard_log_line("arm64_guard: shim active (protecting ARM64EC Wine modules from x86_64 inline hooks)");
-    } else if (reason == DLL_PROCESS_DETACH && g_logLockReady) {
-        DeleteCriticalSection(&g_logLock);
-        g_logLockReady = 0;
+        wchar_t path[MAX_PATH] = {0};
+        if (GetModuleFileNameW(hinst, path, MAX_PATH) > 0) {
+            wchar_t* slash = wcsrchr(path, L'\\');
+            if (slash && (size_t)(slash - path) + 18 < MAX_PATH) {
+                wcscpy(slash + 1, L"arm64_guard.log");
+                wcscpy(g_logPath, path);
+            }
+        }
+        guard_ring_push(LOG_KIND_ACTIVE, 0, 0);
+        g_logThread = CreateThread(NULL, 65536, guard_log_thread_proc, NULL, 0, NULL);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        InterlockedExchange(&g_stopping, 1);
+        if (g_logThread) {
+            CloseHandle(g_logThread);
+            g_logThread = NULL;
+        }
     }
     return TRUE;
 }
