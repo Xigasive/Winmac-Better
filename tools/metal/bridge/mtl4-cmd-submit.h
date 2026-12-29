@@ -3981,7 +3981,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         }
 
         os_unfair_lock_lock(&residency_lock);
-        drain_pending_residency();
+        int deferred_removes = drain_pending_residency_adds_only();
         if (residency_dirty) {
             u64 t0 = commit_begin();
             pace_residency(residency);
@@ -3990,6 +3990,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             commit_took(t0, "submit_mtl4");
         }
         os_unfair_lock_unlock(&residency_lock);
+        if (deferred_removes) res_kick();
 
         [cb4 endCommandBuffer];
         u64 serial = ++last_serial;

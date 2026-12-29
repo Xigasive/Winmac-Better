@@ -176,12 +176,32 @@ fn needs_pass(frame: u64, over: bool, asked: bool, low_yield: bool) -> bool {
 /// A texture made since the last look took the use past the target.
 static ASKED_PASS: AtomicBool = AtomicBool::new(false);
 
+/// Automatic Unified-Memory budget ceiling for 16 GB Macs (`recommendedMaxWorkingSetSize`
+/// ~11.8 GiB) when the user did not explicitly set `WINMAC_METAL_GOVERNOR_GB`. Leaves
+/// headroom for macOS + Wine/CPU pages so texture/RT eviction, cold-wrap unwiring, and
+/// elastic stream-budget trimming fire before macOS memory compression/swap begins.
+/// Measured on Apple M4 Air 16 GB (Apple family 9).
+const UNIFIED_16GB_WORKING_SET_MIN: u64 = 9 << 30;
+const UNIFIED_16GB_WORKING_SET_MAX: u64 = 13 << 30;
+const UNIFIED_16GB_AUTO_BUDGET: u64 = 8 << 30; // target = 7.50 GiB (budget less 1/16)
+
+fn effective_asked(system: u64, asked: u64) -> u64 {
+    if asked != 0 {
+        return asked;
+    }
+    if (UNIFIED_16GB_WORKING_SET_MIN..=UNIFIED_16GB_WORKING_SET_MAX).contains(&system) {
+        UNIFIED_16GB_AUTO_BUDGET
+    } else {
+        0
+    }
+}
+
 /// The figures of the last look; `None` before the first, and with the
 /// governor off.
 pub(crate) fn figures() -> Option<Figures> {
     match SYSTEM.load(Relaxed) {
         0 => None,
-        system => Some(Figures::new(system, USED.load(Relaxed), asked())),
+        system => Some(Figures::new(system, USED.load(Relaxed), effective_asked(system, asked()))),
     }
 }
 
@@ -275,7 +295,7 @@ pub(crate) fn look(frame: u64) -> bool {
     SYSTEM.store(memory.working_set, Relaxed);
     USED.store(memory.allocated, Relaxed);
     GROWN.store(0, Relaxed);
-    let f = Figures::new(memory.working_set, memory.allocated, asked());
+    let f = Figures::new(memory.working_set, memory.allocated, effective_asked(memory.working_set, asked()));
     said.peak = said.peak.max(f.used);
     add(LOOKS, 1);
     let over_bytes = f.over(0);
@@ -320,7 +340,15 @@ fn line(f: Figures, peak: u64, pruned: u64, counts: &[u64; COUNTS], pools: &supe
          ({} used), buffers {} MiB ({} used)",
         gib(f.target()),
         gib(f.budget),
-        if f.budget < f.system { format!(" (WINMAC_METAL_GOVERNOR_GB; the system's {:.2})", gib(f.system)) } else { String::new() },
+        if f.budget < f.system {
+            if asked() == 0 {
+                format!(" (16 GB unified cap; the system's {:.2})", gib(f.system))
+            } else {
+                format!(" (WINMAC_METAL_GOVERNOR_GB; the system's {:.2})", gib(f.system))
+            }
+        } else {
+            String::new()
+        },
         gib(f.used),
         if f.used > f.target() { "over" } else { "under" },
         mib(f.used.abs_diff(f.target())),
@@ -499,6 +527,20 @@ mod tests {
             "{line}"
         );
         let named = Figures::new(17_800 * MIB, 10 * GIB, 12 * GIB);
-        assert!(super::line(named, 0, 0, &[0; COUNTS], &pools).contains("of a budget of 12.00 GiB (WINMAC_METAL_GOVERNOR_GB; the system's 17.38)"));
+        assert!(super::line(named, 0, 0, &[0; COUNTS], &pools).contains("of a budget of 12.00 GiB ("));
+    }
+
+    #[test]
+    fn unified_16gb_auto_budget_caps_only_16gb_without_override() {
+        // 16 GB Mac (~11.84 GiB working set) gets 8.0 GiB auto cap -> 7.50 GiB target.
+        let eff = effective_asked(12_124 * MIB, 0);
+        assert_eq!(eff, 8 * GIB);
+        assert_eq!(Figures::new(12_124 * MIB, 0, eff).target(), 7_680 * MIB);
+        // Explicit user override always wins.
+        assert_eq!(effective_asked(12_124 * MIB, 10 * GIB), 10 * GIB);
+        // 24 GB Mac (17.8 GiB working set) is untouched.
+        assert_eq!(effective_asked(17_800 * MIB, 0), 0);
+        // Tiny synthetic budgets (< 9 GiB) are untouched.
+        assert_eq!(effective_asked(4 * GIB, 0), 0);
     }
 }

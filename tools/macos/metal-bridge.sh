@@ -570,6 +570,29 @@ static void drain_pending_residency(void)
         for (id<MTLAllocation> a in adds) drained_bytes += a.allocatedSize;
     }
 }
+// Called with residency_lock held on the submit hot path: only drains pending ADDS that the
+// upcoming command buffer may reference, leaving pending REMOVES for the background residency
+// worker so frees/evictions never stall `submit_mtl4` for 25-60 ms with a sync commit.
+static int drain_pending_residency_adds_only(void)
+{
+    if (!res_queue_on()) return 0;
+    NSMutableSet *adds;
+    int has_removes = 0;
+    os_unfair_lock_lock(&pend_lock);
+    adds = pend_add;
+    pend_add = nil;
+    has_removes = (pend_remove && pend_remove.count > 0);
+    os_unfair_lock_unlock(&pend_lock);
+    if (adds && adds.count > 0) {
+        residency_batch_add(residency, adds);
+        residency_dirty = 1;
+        if (commit_lines_on()) {
+            drained_adds += adds.count;
+            for (id<MTLAllocation> a in adds) drained_bytes += a.allocatedSize;
+        }
+    }
+    return has_removes;
+}
 // Takes `allocation` out of the residency set (or out of the pending adds).
 static void unresident(id<MTLAllocation> allocation)
 {

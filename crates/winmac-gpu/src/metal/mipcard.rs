@@ -358,6 +358,33 @@ pub(crate) fn slot_made(handle: u64, heap: usize, index: u32, key: u64, resource
     });
 }
 
+/// Validates that `handle` still directly shows `(expected_tex, expected_first)` and, if so,
+/// registers slot `(heap, index)` so future `Op::Shows` exchanges remake it. Returns `true`
+/// on match so `PLACED_CACHE` can reuse the cached descriptor entry without rebuilding it.
+#[cfg(windows)]
+pub(crate) fn slot_made_if_matches(
+    handle: u64,
+    expected_tex: super::Handle,
+    expected_first: u32,
+    heap: usize,
+    index: u32,
+    key: u64,
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+) -> bool {
+    with_registry(|r| {
+        let Some(e) = r.get_mut(&handle) else { return false };
+        let Some((hosted, first)) = e.shown.as_ref() else { return false };
+        let Some(tex) = hosted.texture() else { return false };
+        let eff_first = if *first > hosted.first { *first } else { 0 };
+        if tex.handle != expected_tex || eff_first != expected_first {
+            return false;
+        }
+        e.slots.insert((heap, index), (key, *resource, *desc));
+        true
+    })
+}
+
 /// Frames between two lines.
 const LINE_FRAMES: u64 = 600;
 static LINE_AT: AtomicU64 = AtomicU64::new(0);

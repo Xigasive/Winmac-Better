@@ -938,6 +938,53 @@ impl Drop for MetalBack {
     }
 }
 
+/// Cadence for Metal `WINMAC_TEXTURE_BACK` copies (`WINMAC_TEXTURE_BACK_EVERY`, default `2`).
+/// First write of any texture always copies immediately; subsequent steady-state writes copy
+/// once every `N` frames (`1` = every frame) to cut ~26 GPU blits + 6 MB/frame CPU readback
+/// in half without breaking water buoyancy or river physics.
+fn copy_back_every_from(value: Option<&str>) -> u64 {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(n) if n >= 1 => n.min(8),
+        _ => 2,
+    }
+}
+
+#[cfg(windows)]
+fn copy_back_every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let n = copy_back_every_from(std::env::var("WINMAC_TEXTURE_BACK_EVERY").ok().as_deref());
+        if n > 1 {
+            tracing::info!(
+                every = n,
+                "WINMAC_TEXTURE_BACK_EVERY: steady-state Metal water copy-backs run every {n} frames (first sight immediate)"
+            );
+        }
+        n
+    })
+}
+
+#[cfg(windows)]
+fn should_copy_back_metal(owner: usize, frame: u64) -> bool {
+    let every = copy_back_every();
+    if every <= 1 {
+        return true;
+    }
+    static LAST_COPIED: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
+    let mut guard = LAST_COPIED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if map.len() > 256 {
+        map.retain(|_, &mut last| frame.saturating_sub(last) < 600);
+    }
+    match map.get(&owner).copied() {
+        Some(last) if frame.saturating_sub(last) < every => false,
+        _ => {
+            map.insert(owner, frame);
+            true
+        }
+    }
+}
+
 /// Records Metal blit downloads for every subresource of `target` into a shared
 /// read-back buffer; lands into tiled title memory once the GPU finishes.
 #[cfg(windows)]
@@ -947,6 +994,9 @@ pub(crate) fn record_metal(
 ) -> Option<(Arc<MetalBack>, Arc<crate::metal::texture::MetalTexture>)> {
     if !target.valid() {
         count(STALE, 1);
+        return None;
+    }
+    if !should_copy_back_metal(target.owner(), crate::frame::current()) {
         return None;
     }
     let m = crate::metal::metal()?;
@@ -1064,6 +1114,15 @@ fn write_title(at: usize, bytes: &[u8]) {
 mod tests {
     use super::*;
     use winmac_formats::texture::{Texture, TextureDesc};
+
+    #[test]
+    fn copy_back_cadence_defaults_to_every_two_and_clamps() {
+        assert_eq!(copy_back_every_from(None), 2);
+        assert_eq!(copy_back_every_from(Some("0")), 2);
+        assert_eq!(copy_back_every_from(Some("1")), 1);
+        assert_eq!(copy_back_every_from(Some(" 3 ")), 3);
+        assert_eq!(copy_back_every_from(Some("99")), 8);
+    }
 
     #[test]
     fn the_switch_names_its_kinds() {

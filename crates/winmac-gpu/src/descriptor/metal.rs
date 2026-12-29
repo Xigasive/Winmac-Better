@@ -100,9 +100,12 @@ struct SlotMeta {
     /// A sampler's or a null view's entry: kept with no texture to check.
     cache_sampler: bool,
     /// `WINMAC_MIPS_ON_CARD`: the mip handle the entry is a
-    /// view of (0: none). Such an entry is never kept: the handle's texture
-    /// changes under it.
+    /// view of (0: none).
     mip: u64,
+    /// Generation-verified mip-handle metadata when the handle directly showed
+    /// its own texture (not null, not a stand-in), allowing `PLACED_CACHE` reuse
+    /// while preserving `remake_mip` notifications.
+    mip_cache: Option<MipCacheInfo>,
     /// mac: the shadow typed view the entry names, counted as shown by this slot ([`ShadowHold`]); none unless
     /// the shadows' uses are counted ([`shadow_uses_on`]).
     shadow: Option<ShadowHold>,
@@ -145,6 +148,19 @@ fn view_cache_on() -> bool {
 
 const VIEW_CACHE_SHARDS: usize = 64;
 
+/// Mip-handle metadata kept alongside a cached placed-view entry so hits verify
+/// the handle still shows the exact same `(tex_handle, first)` and register the
+/// slot for future `remake_mip` exchanges.
+#[derive(Clone, Copy)]
+struct MipCacheInfo {
+    handle: u64,
+    tex_handle: Handle,
+    first: u32,
+    ident: u64,
+    resource: [u32; 14],
+    desc: [u32; 16],
+}
+
 /// An entry kept, and what writing it into a slot needs.
 struct CachedMetalView {
     generation: u32,
@@ -162,6 +178,8 @@ struct CachedMetalView {
     /// Weak reference to a cached typed buffer view so `BUFFER_CACHE` never
     /// serves a resource ID after [`evict_unused_typed`] drops it.
     typed_view: Option<Weak<TypedView>>,
+    /// Direct mip-handle metadata when cached under `WINMAC_MIPS_ON_CARD`.
+    mip: Option<MipCacheInfo>,
 }
 
 /// mac: what a kept buffer entry needs besides the entry: its wrap's id and handle, the wraps' move epoch it was
@@ -185,6 +203,7 @@ struct ResolvedCachedView {
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     wrap: Option<BufferWrap>,
     typed_view: Option<Arc<TypedView>>,
+    mip: Option<MipCacheInfo>,
 }
 
 /// mac: `WINMAC_METAL_BUFFER_CACHE=1` (off unless set): entries of buffer views (constant, table and placed) are
@@ -207,7 +226,7 @@ fn buffer_cache_on() -> bool {
     })
 }
 
-/// Kept buffer entries a thread holds at most: past it its cache is emptied.
+/// Kept buffer entries per generation a thread holds before rotating (`curr` + `prev` = 16,384).
 const BUFFER_CACHE_CAP: usize = 8192;
 
 /// Inline buffer records carry the aligned address in their low bits.
@@ -236,6 +255,7 @@ type KeyMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<KeyHasher>>;
 struct BufferShard {
     epoch: u64,
     entries: KeyMap<CachedMetalView>,
+    prev: KeyMap<CachedMetalView>,
 }
 
 thread_local! {
@@ -244,7 +264,7 @@ thread_local! {
     static BUFFER_CACHE: std::cell::RefCell<Option<BufferShard>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Slots written from a kept buffer entry, and thread caches emptied because the epoch moved or the cap was reached.
+/// Slots written from a kept buffer entry, and thread caches emptied because the epoch moved or rotated.
 static BUFFER_HITS: AtomicU64 = AtomicU64::new(0);
 static BUFFER_CLEARS: AtomicU64 = AtomicU64::new(0);
 
@@ -254,14 +274,22 @@ fn lookup_buffer_cache(key: u64) -> Option<ResolvedCachedView> {
         let mut c = c.borrow_mut();
         let shard = c.as_mut()?;
         if shard.epoch != now {
-            if !shard.entries.is_empty() {
+            if !shard.entries.is_empty() || !shard.prev.is_empty() {
                 BUFFER_CLEARS.fetch_add(1, Ordering::Relaxed);
             }
             shard.entries.clear();
+            shard.prev.clear();
             shard.epoch = now;
             return None;
         }
-        let c = shard.entries.get(&key)?;
+        let c = match shard.entries.get(&key) {
+            Some(v) => v,
+            None => {
+                // Promote hot entry from previous generation so cap rotation never causes a miss storm.
+                let promoted = shard.prev.remove(&key)?;
+                shard.entries.entry(key).or_insert(promoted)
+            }
+        };
         let wrap = c.wrap.filter(|w| w.epoch == now)?;
         let typed_view = match &c.typed_view {
             Some(w) => {
@@ -281,6 +309,7 @@ fn lookup_buffer_cache(key: u64) -> Option<ResolvedCachedView> {
             depth: None,
             wrap: Some(wrap),
             typed_view,
+            mip: None,
         })
     })
 }
@@ -292,17 +321,27 @@ fn insert_buffer_cache(entries: &mut Vec<(u64, CachedMetalView)>) {
     let now = crate::metal::memory::move_epoch();
     BUFFER_CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        let shard = c.get_or_insert_with(|| BufferShard { epoch: now, entries: KeyMap::default() });
+        let shard = c.get_or_insert_with(|| BufferShard {
+            epoch: now,
+            entries: KeyMap::default(),
+            prev: KeyMap::default(),
+        });
         for (key, e) in entries.drain(..) {
             if e.wrap.is_none_or(|w| w.epoch != now) {
                 continue;
             }
-            if shard.epoch != now || shard.entries.len() >= BUFFER_CACHE_CAP {
-                if !shard.entries.is_empty() {
+            if shard.epoch != now {
+                if !shard.entries.is_empty() || !shard.prev.is_empty() {
                     BUFFER_CLEARS.fetch_add(1, Ordering::Relaxed);
                 }
                 shard.entries.clear();
+                shard.prev.clear();
                 shard.epoch = now;
+            } else if shard.entries.len() >= BUFFER_CACHE_CAP {
+                // Rotate generations instead of cold-wiping all active buffer views.
+                shard.prev.clear();
+                std::mem::swap(&mut shard.entries, &mut shard.prev);
+                BUFFER_CLEARS.fetch_add(1, Ordering::Relaxed);
             }
             shard.entries.insert(key, e);
         }
@@ -382,6 +421,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         depth,
         wrap: None,
         typed_view: None,
+        mip: cached.mip,
     })
 }
 
@@ -1285,7 +1325,7 @@ impl MetalHeap {
                 } else if tag != VIEW_TAG || key == 0 {
                     drop_item = self.clear_in_stripe(&mut stripe.textures, idx);
                     None
-                } else if let Some(hit) = self.cached_view(cache, i, generation, frame, None) {
+                } else if let Some(hit) = self.cached_view(cache, idx, key, i, generation, frame, None) {
                     let (d, n) = self.write_cached_in_stripe(&mut stripe.textures, idx, key, hit);
                     drop_item = d;
                     n
@@ -1340,7 +1380,7 @@ impl MetalHeap {
                         if let Some(d) = self.clear_in_stripe(&mut stripe.textures, idx) {
                             drops.push(d);
                         }
-                    } else if let Some(hit) = self.cached_view(cache, i, generation, frame, Some(&mut stats)) {
+                    } else if let Some(hit) = self.cached_view(cache, idx, key, i, generation, frame, Some(&mut stats)) {
                         let (d, n) = self.write_cached_in_stripe(&mut stripe.textures, idx, key, hit);
                         if let Some(d) = d {
                             drops.push(d);
@@ -1633,6 +1673,7 @@ impl MetalHeap {
                 depth: new_depth.as_ref().map(|(t, unordered)| (Arc::downgrade(t), *unordered)),
                 wrap: None,
                 typed_view: None,
+                mip: meta.mip_cache,
             });
         // mac (`WINMAC_METAL_BUFFER_CACHE`): a buffer entry of a wrap, whole, no texture, not a shadow's.
         let cached = cached.or_else(|| {
@@ -1664,6 +1705,7 @@ impl MetalHeap {
                 depth: None,
                 wrap: Some(BufferWrap { wrap_id, handle: meta.wrap_handle, epoch: move_before, named: meta.named }),
                 typed_view: meta.typed_view.as_ref().map(Arc::downgrade),
+                mip: None,
             })
         });
         if cache && has_view && self.cacheable(generation) {
@@ -1778,10 +1820,14 @@ impl MetalHeap {
     }
 
     /// The kept entry of view `(i, generation)` for this heap, if kept and live.
+    /// Must be called under `BUILDING.read()` and slot `index`'s stripe lock so
+    /// mip-handle slot registration keeps the exact lock order of `write_view_in_stripe`.
     #[inline]
     fn cached_view(
         &self,
         cache: bool,
+        index: u32,
+        key: u64,
         i: u32,
         generation: u32,
         frame: u64,
@@ -1806,6 +1852,20 @@ impl MetalHeap {
         } else {
             lookup_placed_cache(u64::from(generation) << 32 | u64::from(i), frame)?
         };
+        if let Some(mc) = hit.mip {
+            if !crate::metal::mipcard::slot_made_if_matches(
+                mc.handle,
+                mc.tex_handle,
+                mc.first,
+                self as *const MetalHeap as usize,
+                index,
+                key,
+                &mc.resource,
+                &mc.desc,
+            ) {
+                return None;
+            }
+        }
         if let Some(stats) = stats {
             stats.view_hits += 1;
         } else {
@@ -1893,6 +1953,9 @@ impl MetalHeap {
         self.set_typed_slot(index, hit.typed_view);
         self.set_structure_slot(index, None);
         self.set_slot(index, hit.entry, Some((hit.words, hit.stride_val)), late, old_tex.as_ref());
+        if let Some(s) = self.slot_mip_idents.get(idx_u) {
+            s.store(hit.mip.map_or(0, |mc| mc.ident), Ordering::Relaxed);
+        }
         self.keys[idx_u].store(key, Ordering::Release);
         ((old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth)), wrap_noted)
     }
@@ -2068,7 +2131,7 @@ impl MetalHeap {
                 (None, None)
             } else if tag != VIEW_TAG || key == 0 {
                 (self.clear_in_stripe(&mut stripe.textures, index), None)
-            } else if let Some(hit) = self.cached_view(cache, i, generation, frame, None) {
+            } else if let Some(hit) = self.cached_view(cache, index, key, i, generation, frame, None) {
                 self.write_cached_in_stripe(&mut stripe.textures, index, key, hit)
             } else {
                 let forgot_before = super::views_forgot();
@@ -2838,6 +2901,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                     MIP_STOOD_IN.fetch_add(1, Ordering::Relaxed);
                 }
                 let made = shown.and_then(|(t, first)| {
+                    let tex_handle = t.handle;
                     let held = t.drop.max(first);
                     let mut e = texture_entry_of(t, std::ptr::null(), words, *unordered, meta, first)?;
                     // Diagnostics (`WINMAC_MIPS_VIEW_FLOOR=<n>`, unset: 0): the view shows no level
@@ -2848,12 +2912,28 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                     if floor > starts && e.metadata == 0 {
                         e.metadata = u64::from(((floor - starts) as f32).to_bits());
                     }
-                    Some(e)
+                    Some((e, tex_handle, first))
                 });
-                meta.cache_owner = None;
                 match made {
-                    Some(e) => e,
+                    Some((e, tex_handle, first)) => {
+                        if !stood {
+                            // Direct mip-handle hit: keep `meta.cache_owner` so `PLACED_CACHE`
+                            // reuses this entry while verifying `(tex_handle, first)` on hit.
+                            meta.mip_cache = Some(MipCacheInfo {
+                                handle: address,
+                                tex_handle,
+                                first,
+                                ident,
+                                resource: *resource,
+                                desc: *desc,
+                            });
+                        } else {
+                            meta.cache_owner = None;
+                        }
+                        e
+                    }
                     None => {
+                        meta.cache_owner = None;
                         MIP_NULLS.fetch_add(1, Ordering::Relaxed);
                         meta.mip_null = true;
                         crate::metal::mipcard::note_null(address);

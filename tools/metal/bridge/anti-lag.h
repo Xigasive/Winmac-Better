@@ -98,11 +98,19 @@ static int al_done(ALState *s, const ALFrame *f)
     if (s->nr && f->nr <= s->nr) return 0;
     const double before = s->to, pace = f->from - s->from, lead = f->from - f->origin;
     // Allow down to ~4 fps (`pace < 0.25`, `lead < 0.6`) so GPU-heavy scenes keep learning stably.
-    const int next = s->nr && f->nr == s->nr + 1 && pace > 0.0 && pace < 0.25;
+    // On an isolated hitch (`0.25 <= pace < 2.0`) on consecutive frames, skip the outlier sample
+    // instead of wiping the entire learned window (which previously let the CPU run 4-5 frames
+    // ahead of the GPU and stall `MTL4_CMD_RING` with 70-149 ms submit waits + >300 ms input lag).
+    const int consec = s->nr && f->nr == s->nr + 1;
+    const int next = consec && pace > 0.0 && pace < 0.25;
     s->nr = f->nr;
     s->from = f->from;
     s->to = f->to;
-    if (!next) { s->needs = s->works = s->paces = 0; return 0; }
+    if (!next) {
+        if (consec && pace >= 0.25 && pace < 2.0) return 0;
+        s->needs = s->works = s->paces = 0;
+        return 0;
+    }
     if (f->lost || !f->parts || !(f->origin > 0.0 && lead > 0.0 && lead < 0.6)) return 0;
     s->pace[s->paces++ % AL_PACES] = pace;
     const double room = al_room(f, before) + fmax(0.0, f->slack - 0.0002);
@@ -148,10 +156,13 @@ static double al_ready(const ALState *s, const ALFrame *f, double now)
 
 static double al_hold(const ALState *s, unsigned nr, double now, const ALFrame *flying, double flip)
 {
-    if (!al_knows(s) || nr <= s->nr || nr - s->nr > 5) return 0.0;
+    if (!al_knows(s) || nr <= s->nr) return 0.0;
     const double work = al_sorted(s->work, AL_WORKS, AL_WORKS / 2 - 1);
     const double pair = al_sorted(s->pair, AL_WORKS, AL_WORKS / 2 - 1);
-    const unsigned ahead = nr - s->nr - 1;
+    // Clamp queue depth instead of disabling pacing past 5 frames in flight so GPU-bound
+    // bursts cannot run away into ring-buffer starvation.
+    const unsigned raw_ahead = nr - s->nr - 1;
+    const unsigned ahead = raw_ahead > 4 ? 4 : raw_ahead;
     double chip = s->to;
     if (ahead) {
         const double done = flying && flying->nr == s->nr + 1 ? al_reaches(s, flying, work) : chip + work;
@@ -159,5 +170,5 @@ static double al_hold(const ALState *s, unsigned nr, double now, const ALFrame *
     }
     const double from = fmax(fmax(now, chip) + work, flip > 0.0 ? flip : s->from + (ahead + 1) * al_sorted(s->pace, AL_PACES, 1));
     const double held = from - al_needs(s) - s->reserve - now;
-    return fmax(0.0, held);
+    return fmin(0.15, fmax(0.0, held));
 }

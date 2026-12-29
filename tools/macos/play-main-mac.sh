@@ -536,6 +536,22 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_PLACED_CACHE 1
   d WINMAC_METAL_AMORTIZE_VIEW_PRUNE 1
   d WINMAC_METAL_CLEAN_VERIFY 1
+  # Metal 4 texture view pools (macOS 26+): places shader-only views in MTLTextureViewPool instead of
+  # allocating/retaining an Obj-C MTLTexture object per view (falls back to objects automatically if unsupported).
+  case "$fg_family" in
+    1009|1010)
+      d WINMAC_METAL_VIEW_POOL 1
+      # Bit-safe / verified shader optimization passes on Apple family 9/10 (M3-M5) to lower GPU frame time
+      # without reducing image quality. First start after enabling rebuilds translated shader cache once.
+      d WINMAC_NO_LOOP_DISCARD 1
+      d WINMAC_COUNTED_LOOPS 1
+      d WINMAC_TYPED_FUSE 1
+      d WINMAC_FIRST_LANE 1
+      d WINMAC_LIGHT_DESCALAR 1
+      d WINMAC_MEET_TOGETHER 1
+      d WINMAC_SHADER_CLEAN_PASSES 479
+      ;;
+  esac
   # Left off: WINMAC_METAL_VIEWED_SCAN and WINMAC_METAL_LATE_ENTRIES (with the view cache together, coloured blocks over
   # skin in one run); WINMAC_APU_ASYNC, WINMAC_DSP_ASYNC and WINMAC_DSP_RAMP (with WINMAC_AUDIO_PRIORITY
   # and WINMAC_PROCESS_PRIORITY, which are on above, together 1 to 2 fps slower).

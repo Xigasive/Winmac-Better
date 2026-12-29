@@ -19,7 +19,7 @@ enum { M4Q_DISPATCH, M4Q_PIPE, M4Q_DRAW, M4Q_RT };
 enum {
     M4Q_LIMIT = 32,       // replacements of one queue
     M4Q_TEST_MS = 2000,   // how long a test may take
-    M4Q_TRAIL = 64,       // submissions remembered; more than can be under way (MTL4_CMD_RING)
+    M4Q_TRAIL = 128,      // submissions remembered; more than can be under way (MTL4_CMD_RING)
     M4Q_TRAIL_PIPES = 6,
 };
 static const u64 M4Q_PAUSE_NS = 10000000000ull; // after an attempt that led nowhere
