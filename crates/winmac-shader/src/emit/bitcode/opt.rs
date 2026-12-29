@@ -66,6 +66,7 @@ mod meet_tests;
 mod need;
 mod own_lights;
 mod same;
+mod superopt;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -90,6 +91,8 @@ pub const TABLES: u32 = 32;
 pub const NEED: u32 = 64;
 /// Meetings of the thread group at a barrier that nothing needs ([`meet`]).
 pub const MEET: u32 = 128;
+/// M1-GPU-proved & Z3-verified superoptimization pass ([`superopt`]).
+pub const SUPEROPT: u32 = 256;
 /// Work whose result only some lanes need, behind their own branch ([`lanes`]). Not one of a mask's: a few programs get it
 /// by name (`WINMAC_LANE_BRANCHES=1`).
 pub const LANES: u32 = 8192;
@@ -115,11 +118,11 @@ pub const LOWERING: u32 = CUBE_DIRECT | TYPED_ONE | SLOT_NULLS;
 /// Passes with a switch of their own, not part of [`ALL`].
 pub const ASKED: u32 = OWN_LIGHTS | OWN_LIGHTS_ALL | BITS;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET | LANES | ASKED;
-/// The passes a program gets when none are named: every pass but [`ASKED`], [`LANES`], which no Mac has measured, and
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET | SUPEROPT | LANES | ASKED;
+/// The passes a program gets when none are named: every pass but [`ASKED`], [`LANES`], [`SUPEROPT`], which no Mac has measured, and
 /// [`TABLES`], which measured no gain (Apple family 10, one pair) and so stays one to ask for
 /// (`WINMAC_SHADER_CLEAN_PASSES=63`).
-pub const ALL: u32 = MODULE & !(TABLES | LANES | ASKED);
+pub const ALL: u32 = MODULE & !(TABLES | SUPEROPT | LANES | ASKED);
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -315,6 +318,14 @@ impl Module {
         }
         if passes & NEED != 0 && passes & DEAD != 0 {
             self.drop_dead();
+        }
+        if passes & SUPEROPT != 0 && self.superopt() {
+            if passes & (FOLD | REUSE | FACTS) != 0 {
+                let _ = self.merge(passes);
+            }
+            if passes & DEAD != 0 {
+                self.drop_dead();
+            }
         }
         // Last: what is left is what some lane needs. Behind the new branches their condition is known.
         if passes & LANES != 0 && self.skip_unneeded() != 0 {
