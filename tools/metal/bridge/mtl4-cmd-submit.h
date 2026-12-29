@@ -120,7 +120,9 @@ static id mtl4_make_pass(const u64 *o, u64 flags) API_AVAILABLE(macos(26.0))
 static MTL4RenderPassDescriptor *mtl4_make_render_pass_desc(
     const u64 *o, BOOL reopen_load, BOOL will_split) API_AVAILABLE(macos(26.0))
 {
-    return pass_reuse(o, (reopen_load ? 1 : 0) | (will_split ? 2 : 0), mtl4_make_pass);
+    const u64 flags = (reopen_load ? 1 : 0) | (will_split ? 2 : 0);
+    // A pass into the spare depth target has another texture than its words name: never kept, and no kept one fits it.
+    return mtl4_depth_swap ? mtl4_make_pass(o, flags) : pass_reuse(o, flags, mtl4_make_pass);
 }
 
 static int mtl4_shadow_encode(
@@ -248,7 +250,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (!l || l > a->words - i) break;
             pass_scan_step(&pass_scan, k, l, w + i + 1);
-            if (k == K_OVERLAP && (w[i + 1] & M4_OV_BESIDE)) beside = (int)w[i + 1];
+            if (k == K_OVERLAP && (w[i + 1] & M4_OV_BESIDE)) beside |= (int)w[i + 1];
             if (k == K_OVERLAP && (w[i + 1] & (M4_OV_NEEDS | M4_OV_SPARE)) == M4_OV_NEEDS && beside) split = 1; // what follows is not on the head
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
@@ -3960,6 +3962,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (rt_used_slot >= 0) m4_rt_serial[rt_used_slot] = err_serial;
                 if (event) mtl4_signal_serial(q4, err_serial);
                 if (parts_left) mtl4_part_done(parts_left, err_serial);
+                a->serial = err_serial;
             }
             if (gt4_heap) mtl4_gt_release(gt4_heap);
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }

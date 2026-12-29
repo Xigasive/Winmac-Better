@@ -1369,7 +1369,7 @@ fn stand_in(m: &Metal) -> Option<&'static StandIn> {
         let object = Object::new(m, desc[0].size)?;
         let mut s = Stream::default();
         s.build_bottom(object.handle, 0, desc[0].scratch, 0, &[words]);
-        if let Err(at) = m.submit(&mut s) {
+        if let Err((at, _)) = m.submit(&mut s) {
             tracing::warn!(at, "metal rt: the stand-in bottom level's build was refused; no Metal structure is built");
             return None;
         }
@@ -2668,7 +2668,7 @@ fn empty(m: &Metal) -> Option<&'static Empty> {
         data.write(records, &[Record { transform: [0; 12], options: 0, mask: 0, table: 0, user: 0, bottom: stand.object.id }]);
         let mut s = Stream::default();
         s.build_top(object.handle, 0, desc[0].scratch, (data.handle, records as u64), (data.handle, COUNT_AT as u64), 1);
-        if let Err(at) = m.submit(&mut s) {
+        if let Err((at, _)) = m.submit(&mut s) {
             tracing::warn!(at, "metal rt: the empty top level's build was refused");
             return None;
         }

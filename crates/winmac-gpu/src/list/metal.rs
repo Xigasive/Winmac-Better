@@ -248,6 +248,9 @@ pub(crate) struct Segment {
     character_graph: crate::metal::character_graph::Kept,
     /// `WINMAC_METAL_FRAME_OVERLAP`: what its passes, dispatches and copies read and write.
     pub(crate) touched: Vec<crate::overlap_guard::Entry>,
+    /// `WINMAC_METAL_RT_LANE`: the title memory its copies read where no answer was written yet
+    /// (`crate::metal::rt::reads_answer`): looked at again when it is submitted.
+    pub(crate) copied: Vec<(u64, u64)>,
 }
 
 impl Segment {
@@ -1758,7 +1761,8 @@ impl Recording {
             let mut reads: Vec<This> = Vec::new();
             if let Some(r) = &self.depth {
                 let (_, words) = r.key();
-                let read_only = words[0] != 0 && words[3] & 1 != 0;
+                let stencil = crate::metal::texture::texture(r.resource).is_none_or(|t| format::has_stencil(t.format));
+                let read_only = words[0] != 0 && words[3] & 1 != 0 && (!stencil || words[3] & 2 != 0);
                 if read_only { reads.push(r.resource) } else { writes.push(r.resource) }
             }
             if let Some(e) = self.touches("a pass", &reads, &writes) {
@@ -3783,13 +3787,27 @@ impl Recording {
             e.untold = true;
             return;
         };
-        e.untold |= translated.host.memory || translated.host.heap_writes;
+        // What it reaches by address is a buffer.
+        e.untold_buffers |= translated.host.memory || translated.host.heap_writes;
+        e.untold |= translated.host.heap_writes && p.stores_texture();
         for u in &translated.used {
             let uav = u.kind == ResourceType::Uav;
             match roots.get(usize::from(u.slot)) {
-                // (One byte of it: a resource that meets it holds it.)
+                // It says where it starts, not where it ends. A constant buffer is 64 KiB at most; another view may go on
+                // to the end of the buffer it lies in.
                 Some(&Root::View(at)) if u.root == RootType::Descriptor && at != 0 => {
-                    let r = (at, at + 1, false);
+                    let end = crate::shadow::buffer_holding(at, 1).map(|(start, len)| start + len);
+                    let most = (u.kind == ResourceType::Cbv).then_some(at + (64 << 10));
+                    let end = match end.into_iter().chain(most).min() {
+                        Some(end) => end,
+                        // Memory of the title that no buffer lies in: only the processor writes it, or something untold.
+                        None if !uav => at + 1,
+                        None => {
+                            e.untold_buffers = true;
+                            continue;
+                        }
+                    };
+                    let r = (at, end, false);
                     if uav { e.write(r) } else { e.read(r) }
                 }
                 Some(&Root::Table(handle)) if u.root == RootType::Table => {
@@ -4414,8 +4432,12 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         // synchronize via the bridge fence when switching to/from compute or render
         // encoders, so consecutive buffer copies coalesce into one blit encoder.
         r.current.stream.copy((from.handle, from.offset), (to.handle, to.offset), bytes);
-        if crate::mac_switches::metal_rt_lane() && crate::metal::rt::reads_answer(src, bytes) {
-            r.current.stream.needs_aside();
+        if crate::mac_switches::metal_rt_lane() {
+            if crate::metal::rt::reads_answer(src, bytes) {
+                r.current.stream.needs_aside();
+            } else {
+                r.current.copied.push((src, bytes));
+            }
         }
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);

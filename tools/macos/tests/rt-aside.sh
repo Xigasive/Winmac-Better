@@ -113,7 +113,9 @@ int main(int argc, char **argv)
                 last = sa.serial;
                 if (r % 4 == 3) { struct wait_args w = { .serial = last, .timeout_ms = 10000 }; if (calls[8](&w) || w.done < last) { fprintf(stderr, "a wait timed out\n"); return 9; } }
             }
-            for (int i = 0; i < 1000 && atomic_load(&comp) < last; i++) usleep(1000);
+            // (WINMAC_METAL_COMPLETION_EARLY=0: `comp` moves in the callbacks alone, after `errs`.)
+            for (int i = 0; i < 10000 && atomic_load(&comp) < last; i++) usleep(1000);
+            if (atomic_load(&comp) < last) { fprintf(stderr, "the callbacks did not come\n"); return 10; }
             double wall = (CFAbsoluteTimeGetCurrent() - t0) * 1000 / ROUNDS;
             if (!pass || wall < ms[marks]) ms[marks] = wall;
             for (int r = 0; r < ROUNDS; r++) for (int t = 0; t < TOPS; t++) {
@@ -129,6 +131,7 @@ int main(int argc, char **argv)
 OBJC
 } > "$TMP/t.m"
 /usr/bin/clang -arch arm64 -O2 -fobjc-arc -framework Foundation -x objective-c "$TMP/t.m" -o "$TMP/t"
-WINMAC_METAL4_CMD=1 WINMAC_METAL_NO_CACHE=1 "$TMP/t" "$BRIDGE" > "$TMP/log" 2>&1 || { cat "$TMP/log"; exit 1; }
+WINMAC_METAL4_CMD=1 WINMAC_METAL_NO_CACHE=1 WINMAC_METAL_COMPLETION_EARLY=0 "$TMP/t" "$BRIDGE" > "$TMP/log" 2>&1 || { cat "$TMP/log"; exit 1; }
+grep 'queue replaced' "$TMP/log" || true
 grep -v 'GPU family' "$TMP/log" | tail -4
 echo "rt-aside.sh passed"

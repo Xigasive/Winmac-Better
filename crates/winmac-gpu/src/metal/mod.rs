@@ -837,12 +837,12 @@ impl Metal {
 
     /// Encodes `stream` into one command buffer and commits it; the serial
     /// [`Metal::completed`] reaches when the GPU has finished it, or the
-    /// word where decoding stopped.
-    pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
+    /// word where decoding stopped and, if part of it was committed before that, the serial that part ends at (else 0).
+    pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, (u64, u64)> {
         self.submit_waited(stream, 0)
     }
 
-    pub(crate) fn submit_waited(&self, stream: &mut Stream, waited: u64) -> Result<u64, u64> {
+    pub(crate) fn submit_waited(&self, stream: &mut Stream, waited: u64) -> Result<u64, (u64, u64)> {
         let words = stream.sealed();
         self.submit_words_waited(words, waited)
     }
@@ -850,18 +850,18 @@ impl Metal {
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
     #[allow(dead_code)]
-    pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
+    pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, (u64, u64)> {
         self.submit_words_waited(words, 0)
     }
 
-    pub(crate) fn submit_words_waited(&self, words: &[u64], waited: u64) -> Result<u64, u64> {
+    pub(crate) fn submit_words_waited(&self, words: &[u64], waited: u64) -> Result<u64, (u64, u64)> {
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, waited, ..Default::default() };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         let began = Instant::now();
         unsafe { self.bridge.call(Call::Submit, &mut a) };
         SUBMIT_ALL_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+        if a.ok == 0 { Err((a.bad, a.serial)) } else { Ok(a.serial) }
     }
 
     /// Marks freed anonymous CPU-half pager ranges `MADV_FREE_REUSABLE` in macOS XNU (`Call::AdviseFree`),

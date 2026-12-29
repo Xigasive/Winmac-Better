@@ -349,6 +349,14 @@ impl Stream {
         self.mark(1 << 32);
     }
 
+    /// Commands alone that wait for what structure commands put aside write.
+    pub(crate) fn wait_aside() -> Self {
+        let mut s = Self::default();
+        s.barrier();
+        s.needs_aside();
+        s
+    }
+
     /// Sets `bit` in the header of the last command (the bridge's `OP_ASIDE` and `OP_NEEDS_ASIDE`).
     fn mark(&mut self, bit: u64) {
         if crate::mac_switches::metal_rt_aside() {

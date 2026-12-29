@@ -1519,6 +1519,13 @@ fn pack_lpt_buckets(weights: &[u64], workers: usize) -> Vec<Vec<usize>> {
     buckets
 }
 
+/// `WINMAC_METAL_FRAME_OVERLAP`: the textures about to be uploaded.
+fn tell_overlap(work: &[DirtyWork]) {
+    if crate::overlap_guard::on() {
+        work.iter().for_each(|dw| crate::overlap_guard::upload(dw.tex.title_range()));
+    }
+}
+
 fn detile_work_lpt(work: Vec<DirtyWork>, stream: &mut Stream) -> Vec<Staging> {
     if work.is_empty() {
         return Vec::new();
@@ -1618,6 +1625,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if work.is_empty() {
         return Vec::new();
     }
+    tell_overlap(&work);
     if upload_assist_untried_on() {
         return detile_work_lpt(work, stream);
     }
@@ -1825,6 +1833,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     }
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
     // zero `watch` locks held.
+    tell_overlap(&work);
     detile_work_lpt(work, stream)
 }
 
@@ -4073,7 +4082,9 @@ impl MetalTexture {
         if resource_id == self.resource_id {
             return Some(self.handle);
         }
-        self.views.read().unwrap_or_else(|e| e.into_inner()).values().find(|v| v.resource_id == resource_id).map(|v| v.handle)
+        // (A view for heap entries alone may be a place in a pool: its handle is no texture.)
+        let views = self.views.read().unwrap_or_else(|e| e.into_inner());
+        views.iter().find(|((_, id_only), v)| !id_only && v.resource_id == resource_id).map(|(_, v)| v.handle)
     }
 
     /// Lazily creates a compute-writable twin (colour textures for the depth

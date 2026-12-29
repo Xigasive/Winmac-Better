@@ -35,6 +35,8 @@ pub(crate) struct Entry {
     pub(crate) writes: Vec<Range>,
     /// It may touch memory that is not in them.
     pub(crate) untold: bool,
+    /// The same, but only buffers.
+    pub(crate) untold_buffers: bool,
 }
 
 impl Entry {
@@ -69,13 +71,18 @@ struct Tail {
     writes: Vec<Range>,
     /// The depth target its upscale read.
     depth: Option<Range>,
+    /// Textures written outside the recorded lists (uploads, a depth target's twin): where they start, and a bound of
+    /// where they end.
+    filled: Vec<(u64, u64)>,
+    /// It may touch memory that is not in any of them.
+    untold: bool,
 }
 
 impl Tail {
     /// The recorder writes the depth target down first. What else the upscale reads is done with when the head starts.
     fn after(upscale: &Entry) -> Self {
         let depth = upscale.reads.first().copied();
-        Self { depth, reads: depth.into_iter().collect(), writes: upscale.writes.clone() }
+        Self { depth, reads: depth.into_iter().collect(), writes: upscale.writes.clone(), ..Self::default() }
     }
 }
 
@@ -134,16 +141,52 @@ pub(crate) fn presented() {
 /// frame's head reads.
 pub(crate) fn patched() {
     if on() && let Some(t) = state().tail.as_mut() {
-        t.writes.push((0, u64::MAX, false));
+        t.untold = true;
     }
+}
+
+thread_local! {
+    /// What this thread has recorded since its last [`uploaded`]: the textures, and what else it wrote.
+    static UPLOADS: std::cell::RefCell<(Vec<(u64, u64)>, Option<&'static str>)> = const { std::cell::RefCell::new((Vec::new(), None)) };
+}
+
+/// An upload to the texture at `range` goes ahead of the next submission.
+pub(crate) fn upload(range: (u64, u64)) {
+    if on() {
+        UPLOADS.with_borrow_mut(|u| u.0.push(range));
+    }
+}
+
+/// So does something else, which may be what the last frame reads.
+pub(crate) fn upload_untold(what: &'static str) {
+    if on() {
+        UPLOADS.with_borrow_mut(|u| u.1 = Some(what));
+    }
+}
+
+/// Those uploads are queued now. Whether they may run beside the last frame; if not, they end this frame's head.
+pub(crate) fn uploaded() -> bool {
+    if !on() {
+        return false;
+    }
+    let (textures, untold) = UPLOADS.with_borrow_mut(std::mem::take);
+    let s = &mut *state();
+    let free = s.last.as_ref().map(|last| untold.is_none() && !last.untold && !textures.iter().any(|&t| last.touches_texture(t, shared())));
+    if free == Some(false) {
+        s.last = None;
+        note(untold.map_or("uploads".into(), |what| format!("{what} patches with the uploads")));
+    }
+    if let Some(t) = s.tail.as_mut() {
+        t.untold |= untold.is_some();
+        t.filled.extend_from_slice(&textures);
+    }
+    free == Some(true)
 }
 
 /// A submission copies the depth texture at `range` from or to its writable twin before it runs.
 pub(crate) fn twin(range: (u64, u64)) {
     if on() && let Some(t) = state().tail.as_mut() {
-        let r = (range.0, range.1, true);
-        t.reads.push(r);
-        t.writes.push(r);
+        t.filled.push(range);
     }
 }
 
@@ -161,6 +204,29 @@ fn meets(a: Range, b: Range, shared: bool) -> bool {
         (true, true) if !shared => (a.0, a.1) == (b.0, b.1),
         (true, true) => over,
         _ => shared && over,
+    }
+}
+
+/// Whether `r` meets the texture of [`Tail::filled`]. Its end is a bound, so without shared memory the start decides.
+fn meets_filled(r: Range, t: (u64, u64), shared: bool) -> bool {
+    if shared { r.0 < t.1 && t.0 < r.1 } else { r.2 && r.0 == t.0 }
+}
+
+impl Tail {
+    fn touches_texture(&self, t: (u64, u64), shared: bool) -> bool {
+        self.reads.iter().chain(&self.writes).any(|&r| meets_filled(r, t, shared))
+            || self.filled.iter().any(|&f| if shared { f.0 < t.1 && t.0 < f.1 } else { f.0 == t.0 })
+    }
+}
+
+/// Whether work marked `next` ([`piece`]) can go into one submission with work before it marked `before`. The bridge takes
+/// a submission as a whole: beside the last frame or not, and into the spare depth target or not, so what comes before the
+/// clear stays out of the one that has it.
+pub(crate) fn one_submission(before: Option<bool>, next: Option<bool>) -> bool {
+    match (before, next) {
+        (None, None) | (Some(true), Some(_)) => true,
+        (Some(false), next) => next == Some(false),
+        (Some(true), None) | (None, Some(_)) => false,
     }
 }
 
@@ -185,17 +251,24 @@ pub(crate) struct Told {
 /// head ends inside them.
 fn beside(last: &Tail, cleared: &mut bool, entries: &[Entry], shared: bool) -> Result<(bool, bool), String> {
     let mut to_spare = false;
+    let mut live_attached = false;
+    if last.untold && entries.iter().any(|e| e.untold || !e.reads.is_empty() || !e.writes.is_empty()) {
+        return Err("the last frame touches memory that cannot be told".into());
+    }
     for e in entries {
         if e.mark == Mark::ReadsDepth && *cleared {
             return Ok((to_spare, true));
         }
-        if e.untold {
+        if e.untold || e.untold_buffers {
             return Err(format!("{} touches memory that cannot be told", e.what));
         }
         for &w in &e.writes {
             if last.depth == Some(w) {
                 *cleared |= e.mark == Mark::Clear;
                 if *cleared && matches!(e.mark, Mark::Clear | Mark::Pass) {
+                    if live_attached {
+                        return Err(format!("{} clears the depth that an earlier pass of its list tests against", e.what));
+                    }
                     to_spare = true;
                     continue;
                 }
@@ -206,11 +279,18 @@ fn beside(last: &Tail, cleared: &mut bool, entries: &[Entry], shared: bool) -> R
             if last.writes.iter().any(|&r| meets(w, r, shared)) {
                 return Err(format!("{} writes what the last frame writes", e.what));
             }
+            if last.filled.iter().any(|&t| meets_filled(w, t, shared)) {
+                return Err(format!("{} writes a texture the last frame filled", e.what));
+            }
         }
         for &r in &e.reads {
             if last.writes.iter().any(|&w| meets(w, r, shared)) {
                 return Err(format!("{} reads what the last frame writes", e.what));
             }
+            if last.filled.iter().any(|&t| meets_filled(r, t, shared)) {
+                return Err(format!("{} reads a texture the last frame filled", e.what));
+            }
+            live_attached |= e.mark == Mark::Pass && last.depth == Some(r);
             // (It is in the spare one, not where a read finds it.)
             if *cleared && last.depth == Some(r) && e.mark != Mark::ReadsSpare {
                 return Err(format!("{} reads the depth", e.what));
@@ -261,7 +341,8 @@ pub(crate) fn piece(entries: &[Entry], told: Told, wires: bool) -> Option<bool> 
         } else if let Some(t) = s.tail.as_mut() {
             t.reads.extend_from_slice(&e.reads);
             t.writes.extend_from_slice(&e.writes);
-            if e.untold {
+            t.untold |= e.untold;
+            if e.untold_buffers {
                 t.writes.push((0, u64::MAX, false));
             }
         }
@@ -269,9 +350,32 @@ pub(crate) fn piece(entries: &[Entry], told: Told, wires: bool) -> Option<bool> 
     if told.untold.is_some_and(|kind| kind != WIRE_RESOLVE)
         && let Some(t) = s.tail.as_mut()
     {
-        t.writes.push((0, u64::MAX, false));
+        t.untold = true;
     }
     out
+}
+
+/// Whether a translated program that writes through the heap at computed indices can write a texture there: it has to have
+/// a texture store or an atomic for that. Its bitcode spells the names of what it calls, six bits at a time
+/// (`winmac_shader::emit`); one that does not say so, made by another compiler, may.
+pub(crate) fn may_store_texture(dxil: &[u8]) -> bool {
+    !spells(dxil, "dx.op.") || spells(dxil, "textureSt") || spells(dxil, "op.atomic")
+}
+
+/// Whether the bitcode has `word` (up to 10 characters) as characters of a record that is not abbreviated.
+fn spells(code: &[u8], word: &str) -> bool {
+    let (mut want, mut bits) = (0u128, 0);
+    for c in word.bytes().map(u128::from) {
+        want |= (c & 31 | 32 | c >> 5 << 6) << bits;
+        bits += 12;
+    }
+    let mut seen = 0u128;
+    code.iter().any(|&byte| {
+        (0..8).any(|i| {
+            seen = seen >> 1 | u128::from(byte >> i & 1) << (bits - 1);
+            seen == want
+        })
+    })
 }
 
 #[cfg(test)]
@@ -279,15 +383,42 @@ mod tests {
     use super::*;
 
     const DEPTH: Range = (0x1000, 0x2000, true);
+
+    /// `name` as six-bit characters, `at` bits into the code.
+    fn spelled(names: &[&str], at: usize) -> Vec<u8> {
+        let mut bits = vec![false; at];
+        for c in names.iter().flat_map(|n| n.bytes()) {
+            bits.extend([c & 31 | 32, c >> 5].iter().flat_map(|v| (0..6).map(move |i| v >> i & 1 != 0)));
+        }
+        bits.chunks(8).map(|b| b.iter().enumerate().fold(0, |v, (i, &on)| v | u8::from(on) << i)).collect()
+    }
+
+    #[test]
+    fn only_a_program_that_can_store_a_texture_may() {
+        for at in 0..8 {
+            assert!(!may_store_texture(&spelled(&["dx.op.rawBufferStore.i32", "dx.op.textureLoad.f32"], at)));
+            assert!(may_store_texture(&spelled(&["dx.op.rawBufferStore.i32", "dx.op.textureStore.f32"], at)));
+            assert!(may_store_texture(&spelled(&["dx.op.atomicBinOp.i32"], at)));
+        }
+        assert!(may_store_texture(b"dx.op.rawBufferStore.i32"), "names written another way tell nothing");
+    }
+
+    #[test]
+    fn a_tail_that_may_write_any_buffer_leaves_textures_alone() {
+        let last = Tail { writes: vec![(0, u64::MAX, false)], ..Tail::default() };
+        assert!(beside(&last, &mut false, &[entry(Mark::None, &[OTHER], &[])], false).is_ok());
+        assert!(beside(&last, &mut false, &[entry(Mark::None, &[BUFFER], &[])], false).is_err());
+        assert!(beside(&last, &mut false, &[entry(Mark::None, &[OTHER], &[])], true).is_err());
+    }
     const OTHER: Range = (0x8000, 0x9000, true);
     const BUFFER: Range = (0x1000, 0x1100, false);
 
     fn entry(mark: Mark, reads: &[Range], writes: &[Range]) -> Entry {
-        Entry { what: "x", mark, reads: reads.to_vec(), writes: writes.to_vec(), untold: false }
+        Entry { what: "x", mark, reads: reads.to_vec(), writes: writes.to_vec(), ..Entry::default() }
     }
 
     fn tail() -> Tail {
-        Tail { reads: vec![DEPTH, BUFFER], writes: vec![OTHER], depth: Some(DEPTH) }
+        Tail { reads: vec![DEPTH, BUFFER], writes: vec![OTHER], depth: Some(DEPTH), ..Tail::default() }
     }
 
     fn run(entries: &[Entry], shared: bool) -> Result<(bool, bool), ()> {
@@ -335,6 +466,36 @@ mod tests {
     fn the_tail_starts_with_the_upscales_depth_and_output() {
         let t = Tail::after(&entry(Mark::Upscale, &[DEPTH, (0x3000, 0x4000, true)], &[OTHER]));
         assert_eq!((t.depth, t.reads, t.writes), (Some(DEPTH), vec![DEPTH], vec![OTHER]));
+    }
+
+    #[test]
+    fn an_end_that_cannot_be_told_stops_textures_and_buffers() {
+        let last = Tail { untold: true, ..Tail::default() };
+        for r in [OTHER, BUFFER] {
+            assert!(beside(&last, &mut false, &[entry(Mark::Clear, &[], &[r])], false).is_err());
+            assert!(beside(&last, &mut false, &[entry(Mark::None, &[r], &[])], false).is_err());
+        }
+    }
+
+    #[test]
+    fn a_texture_filled_outside_the_lists_is_met_by_its_start() {
+        let last = Tail { filled: vec![(0x8000, 0x90000)], ..Tail::default() };
+        assert!(beside(&last, &mut false, &[entry(Mark::None, &[OTHER], &[])], false).is_err());
+        assert!(beside(&last, &mut false, &[entry(Mark::None, &[(0x8800, 0x9000, true)], &[])], false).is_ok());
+        assert!(beside(&last, &mut false, &[entry(Mark::None, &[(0x8800, 0x9000, true)], &[])], true).is_err());
+        assert!(tail().touches_texture((0x8000, 0x90000), false));
+        assert!(!tail().touches_texture((0x1100, 0x90000), false));
+    }
+
+    #[test]
+    fn a_pass_against_the_live_depth_stays_out_of_the_clears_submission() {
+        assert!(one_submission(None, None) && one_submission(Some(true), Some(false)) && one_submission(Some(true), Some(true)));
+        assert!(!one_submission(Some(false), Some(true)));
+        for m in [Some(false), Some(true)] {
+            assert!(!one_submission(None, m) && !one_submission(m, None));
+        }
+        let read = entry(Mark::Pass, &[DEPTH], &[]);
+        assert!(run(&[read, entry(Mark::Clear, &[], &[DEPTH])], false).is_err());
     }
 
     #[test]

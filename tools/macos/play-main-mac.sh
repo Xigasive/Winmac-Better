@@ -352,7 +352,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     # Two frames at once. The title's render targets need memory of their own for it, about 1.3 GiB more.
     if [ "$(sysctl -n hw.memsize 2> /dev/null || echo 0)" -ge 34000000000 ]; then
       d WINMAC_METAL_FRAME_OVERLAP 1
-      if [ "$WINMAC_METAL_FRAME_OVERLAP" = 1 ]; then d WINMAC_METAL_ALIAS_SHARE 0; fi
+      # Only where it runs: without one of these it stays off, and the memory would be spent for nothing.
+      if [ "$WINMAC_METAL_FRAME_OVERLAP$WINMAC_METAL_RT_ASIDE$WINMAC_METAL_EVENT_RELAY$WINMAC_METAL_RT_LANE${WINMAC_METAL4_CMD:-1}" = 11111 ]; then
+        d WINMAC_METAL_ALIAS_SHARE 0
+      fi
     fi
   fi
   # 64-bit image maxima and minima (the title's hair and alpha prepasses) as Metal's own texture atomics, which Apple

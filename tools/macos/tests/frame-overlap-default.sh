@@ -29,6 +29,12 @@ for family in 1007 1008 1009 1010; do
         check '1 1 1 1 0' MEMORY=$big
         check '1 1 1 unset 1' MEMORY=$small
         check '1 1 1 0 1' MEMORY=$big WINMAC_METAL_FRAME_OVERLAP=0
+        # Off where a part of it is off: then the render targets go on sharing memory, unless asked not to.
+        check '1 1 0 1 1' MEMORY=$big WINMAC_METAL_RT_LANE=0
+        check '1 0 1 1 1' MEMORY=$big WINMAC_METAL_EVENT_RELAY=0
+        check '0 1 1 1 1' MEMORY=$big WINMAC_METAL_RT_ASIDE=0
+        check '1 1 1 1 1' MEMORY=$big WINMAC_METAL4_CMD=0
+        check '1 1 0 1 0' MEMORY=$big WINMAC_METAL_RT_LANE=0 WINMAC_METAL_ALIAS_SHARE=0
         check 'unset unset unset unset 1' MEMORY=$big RAYS=0
     else
         check 'unset unset unset unset 1' MEMORY=$big

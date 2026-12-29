@@ -361,14 +361,14 @@ static int mtl4_depth_spare_make(void)
     if (!n) return 0;
     n.label = @"winmac spare depth";
     make_resident(n);
-    if (mtl4_depth_spare) unresident(mtl4_depth_spare);
+    if (mtl4_depth_spare) defer_unresident(mtl4_depth_spare); // a copy of it may still be on its way
     mtl4_depth_spare = n;
     return 1;
 }
 static void mtl4_head_make(void) API_AVAILABLE(macos(26.0))
 {
     mtl4_head_q = nil; mtl4_head_open = 0; mtl4_up_pending = 0;
-    mtl4_depth_swap = 0; mtl4_depth_owed = 0;
+    mtl4_depth_swap = 0; // (`mtl4_depth_owed` stays: m4q_restart_main)
     if (!mtl4_set("WINMAC_METAL_FRAME_OVERLAP") || !mtl4_lane_q) return;
     int made = 1;
     for (int i = 0; i < 4; i++) {
@@ -377,7 +377,8 @@ static void mtl4_head_make(void) API_AVAILABLE(macos(26.0))
     }
     mtl4_head_ev = [device newEvent]; mtl4_head_relay_ev = [device newEvent]; mtl4_head_xev = [device newSharedEvent];
     mtl4_head_fence = [device newFence]; mtl4_head_rfence = [device newFence];
-    mtl4_head_v = mtl4_head_xval = mtl4_tail_v = 0;
+    mtl4_head_v = mtl4_head_xval = 0;
+    mtl4_tail_v = 1; // the frame under way, if a queue was replaced: the next one's head waits for its upscale too
     memset(mtl4_head_state, 0, sizeof(mtl4_head_state));
     id<MTL4CommandQueue> q = [device newMTL4CommandQueue];
     if (!made || !q || !mtl4_head_ev || !mtl4_head_relay_ev || !mtl4_head_xev || !mtl4_head_fence || !mtl4_head_rfence) return;
