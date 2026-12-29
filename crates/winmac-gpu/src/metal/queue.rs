@@ -334,6 +334,7 @@ pub(crate) fn present(
         *pending += 1;
         prev
     };
+    crate::overlap_guard::presented();
     enqueue_submit(SubmitJob::Present { frame, size, texture, pq, overlay });
     let ll = low_latency_mode();
     if ll > 0 {
@@ -616,7 +617,7 @@ fn pump(s: &mut State) -> u32 {
     }
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
+    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>, mut beside: Option<bool>| {
         static REUSE: OnceLock<bool> = OnceLock::new();
         let reuse = *REUSE.get_or_init(|| crate::switch::on("WINMAC_PACKET_REUSE"));
         let first_words = items.first().map_or(0, |(segment, _)| segment.stream.words().len());
@@ -649,10 +650,16 @@ fn pump(s: &mut State) -> u32 {
                         crate::list::metal::twin_submitted(u.first, u.late, u.last, newer.load(Ordering::Relaxed));
                     newer.store(after, Ordering::Relaxed);
                     if let Some(to_depth) = to_depth {
-                        u.depth.record_twin_sync(to_depth, &mut prelude);
+                        if u.depth.record_twin_sync(to_depth, &mut prelude) {
+                            crate::overlap_guard::twin(u.depth.title_range());
+                        }
                     }
                 }
                 if !prelude.is_empty() {
+                    // It reads or writes a depth target that no entry tells of.
+                    if beside.take().is_some() {
+                        crate::overlap_guard::end("a depth twin");
+                    }
                     batch_words.stream(prelude);
                 }
                 // `WINMAC_WIRE_OVERLAY`: the frame's first wire coverage starts from none, and its wires are moved
@@ -734,8 +741,17 @@ fn pump(s: &mut State) -> u32 {
                 o.staging.extend(super::pages::take_gpu_patches(&mut patch_stream));
             }
             if !patch_stream.is_empty() {
+                crate::overlap_guard::patched();
+                if beside.take().is_some() {
+                    crate::overlap_guard::end("patches");
+                }
                 batch_words = batch_words.prepend(patch_stream);
             }
+        }
+        if let Some(depth) = beside {
+            let mut mark = super::Stream::default();
+            mark.overlap_beside(depth);
+            batch_words = batch_words.prepend(mark);
         }
         enqueue_submit(SubmitJob::Batch { seq: 0, enq_at: None, words: batch_words, keep_bytes, owed: o });
     };
@@ -751,11 +767,28 @@ fn pump(s: &mut State) -> u32 {
         let mut non_empty = 0usize;
         let mut words = 0usize;
         let mut first = true;
+        let guard = crate::overlap_guard::on();
+        let mut beside = None;
         for (seg, barrier) in items {
             let w = seg.stream.words().len();
+            if guard {
+                let next = crate::overlap_guard::piece(&seg.touched, seg.stream.unrecorded(), seg.wire_cover.is_some());
+                // A submission is wholly beside the last frame or not at all.
+                if next.is_some() != beside.is_some() && non_empty > 0 {
+                    submit_chunk(std::mem::take(&mut chunk), beside);
+                    non_empty = 0;
+                    words = 0;
+                    first = false;
+                    beside = None;
+                }
+                beside = match (beside, next) {
+                    (Some(a), Some(b)) => Some(a || b),
+                    (_, next) => next,
+                };
+            }
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
-                submit_chunk(std::mem::take(&mut chunk));
+                submit_chunk(std::mem::take(&mut chunk), beside);
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -767,7 +800,7 @@ fn pump(s: &mut State) -> u32 {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk);
+            submit_chunk(chunk, beside);
         }
     };
     let mut run = |_queue: usize, segments: Vec<Arc<Segment>>| {

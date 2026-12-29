@@ -246,6 +246,8 @@ pub(crate) struct Segment {
     pub(crate) wire_resolve: Option<crate::metal::wire_overlay::Target>,
     /// `WINMAC_CHARACTER_GRAPH`: what its passes name, and what the GPU copies back for them.
     character_graph: crate::metal::character_graph::Kept,
+    /// `WINMAC_METAL_FRAME_OVERLAP`: what its passes, dispatches and copies read and write.
+    pub(crate) touched: Vec<crate::overlap_guard::Entry>,
 }
 
 impl Segment {
@@ -793,6 +795,14 @@ impl Recording {
             }
         }
         self.discards.used(c.tex.handle);
+        // A clear of the whole depth target.
+        let whole = c.depth
+            && c.flags & 1 != 0
+            && (c.flags & 2 != 0 || !format::has_stencil(c.tex.format))
+            && (c.tex.width, c.tex.height, c.tex.mips, c.tex.depth_or_layers) == (c.size.0, c.size.1, 1, 1);
+        if let Some(e) = self.touches("a clear", &[], &[c.resource]).filter(|_| whole) {
+            e.mark = crate::overlap_guard::Mark::Clear;
+        }
         let mut a = c.a;
         let first = a.slice;
         let samples = c.tex.samples;
@@ -963,7 +973,9 @@ impl Recording {
         self.end_pass();
         if !self.texback_targets.is_empty() {
             self.current.stream.barrier();
-            for target in self.texback_targets.drain(..) {
+            for target in std::mem::take(&mut self.texback_targets) {
+                let owner = target.owner() as This;
+                self.touches("a texture read back", &[owner], &[]);
                 if let Some((back, tex)) = crate::texback::record_metal(&mut self.current.stream, target) {
                     self.current.texbacks.push(back);
                     self.current.keep.push(tex);
@@ -1018,6 +1030,11 @@ impl Recording {
         if let Some(to_depth) = copy {
             self.end_pass();
             if t.record_twin_sync(to_depth, &mut self.current.stream) {
+                if let Some(e) = self.touches("a depth twin", &[], &[]) {
+                    let (a, b) = t.title_range();
+                    e.read((a, b, true));
+                    e.write((a, b, true));
+                }
                 self.current.keep.push(t.clone());
             }
         }
@@ -1736,6 +1753,18 @@ impl Recording {
                 *clear = [0.0, 0.0, 0.0, 1.0];
             }
         }
+        if crate::overlap_guard::on() {
+            let mut writes: Vec<This> = self.colors.iter().flatten().map(|r| r.resource).collect();
+            let mut reads: Vec<This> = Vec::new();
+            if let Some(r) = &self.depth {
+                let (_, words) = r.key();
+                let read_only = words[0] != 0 && words[3] & 1 != 0;
+                if read_only { reads.push(r.resource) } else { writes.push(r.resource) }
+            }
+            if let Some(e) = self.touches("a pass", &reads, &writes) {
+                e.mark = crate::overlap_guard::Mark::Pass;
+            }
+        }
         self.current.stream.pass(
             &colors,
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
@@ -1832,6 +1861,11 @@ impl Recording {
             return None;
         };
         self.pass_writes |= p.writes;
+        if crate::overlap_guard::on() {
+            for i in 0..n_stages {
+                self.touches_shader(p, i, false);
+            }
+        }
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u64, u32)> = Vec::new();
         if let Some((rects, first)) = expand {
@@ -1967,6 +2001,10 @@ impl Recording {
         {
             crate::ambient_estimate::metal_sky_drawn(sky.resource);
         }
+        if p.traces {
+            // On the last command: it is after every structure command of this stream, and before the draw.
+            self.current.stream.needs_aside();
+        }
         Some(p)
     }
 
@@ -2007,6 +2045,9 @@ impl Recording {
         let Some(place) = self.translate_cached(va, size) else { return };
         if (place.left as u64) < size {
             return;
+        }
+        if let Some(e) = self.touches("a fill", &[], &[]) {
+            e.write((va, va + size, false));
         }
         let stream = &mut self.current.stream;
         stream.barrier();
@@ -2176,6 +2217,7 @@ impl Recording {
         note_clear(t.handle, || {
             format!("the alpha light volume (WINMAC_ALPHA_LIGHT), texture {:#x} {}x{}x{} format {}", volume as usize, t.width, t.height, t.depth_or_layers, t.format)
         });
+        self.touches("a clear", &[], &[volume]);
         self.current.stream.clear_uav(
             op_mode,
             t.handle,
@@ -2882,6 +2924,11 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         if exposure.is_some() { r.flush_clears_for(desc.exposure); }
         if reactive.is_some() { r.flush_clears_for(desc.reactive); }
         r.flush_clears_for(desc.output);
+        // Its depth target first: the guard takes it from there.
+        let inputs: Vec<This> = [desc.depth, desc.color, desc.motion, desc.exposure, desc.reactive].into_iter().filter(|p| !p.is_null()).collect();
+        if let Some(e) = r.touches("the upscale", &inputs, &[desc.output]) {
+            e.mark = crate::overlap_guard::Mark::Upscale;
+        }
         r.end_pass();
         r.fresh(&color);
         if let Some(ref d) = depth {
@@ -3044,7 +3091,14 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         let reach = barrier_reach();
         let known = reach && r.dispatch_reach(p);
         let held = if reach && r.current.stream.holds_barrier() { r.barrier_before_dispatch(known) } else { None };
+        if r.touches("a dispatch", &[], &[]).is_some() {
+            r.touches_shader(p, 0, true);
+            r.reads_depth(p);
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
+        if p.traces {
+            r.current.stream.needs_aside();
+        }
         r.current.stream.fix_bytes(&arg_fixes);
         if reach {
             if known {
@@ -3695,6 +3749,150 @@ thread_local! {
 }
 
 impl Recording {
+    /// `WINMAC_METAL_FRAME_OVERLAP`: a new entry for the guard, with these resources read and written. `None` without the
+    /// switch.
+    fn touches(&mut self, what: &'static str, reads: &[This], writes: &[This]) -> Option<&mut crate::overlap_guard::Entry> {
+        if !crate::overlap_guard::on() {
+            return None;
+        }
+        let mut e = crate::overlap_guard::Entry::new(what);
+        let range = |r: This| crate::resource::byte_range(r).map(|(a, b)| (a, b, crate::resource::buffer_bytes(r).is_none()));
+        for &r in reads {
+            match range(r) {
+                Some(r) => e.read(r),
+                None => e.untold = true,
+            }
+        }
+        for &w in writes {
+            match range(w) {
+                Some(w) => e.write(w),
+                None => e.untold = true,
+            }
+        }
+        self.current.touched.push(e);
+        self.current.touched.last_mut()
+    }
+
+    /// What stage `i` of `p` touches with the bound state, into the last entry.
+    fn touches_shader(&mut self, p: &crate::pipeline::metal::MetalPipeline, i: usize, compute: bool) {
+        use winmac_shader::native::ResourceType;
+        let roots = &self.roots[usize::from(compute)];
+        let spans = self.heap_spans;
+        let Some(e) = self.current.touched.last_mut() else { return };
+        let Some(translated) = p.stages.get(i).and_then(|s| s.0.translated()) else {
+            e.untold = true;
+            return;
+        };
+        e.untold |= translated.host.memory || translated.host.heap_writes;
+        for u in &translated.used {
+            let uav = u.kind == ResourceType::Uav;
+            match roots.get(usize::from(u.slot)) {
+                // (One byte of it: a resource that meets it holds it.)
+                Some(&Root::View(at)) if u.root == RootType::Descriptor && at != 0 => {
+                    let r = (at, at + 1, false);
+                    if uav { e.write(r) } else { e.read(r) }
+                }
+                Some(&Root::Table(handle)) if u.root == RootType::Table => {
+                    let at = handle + u64::from(u.table_offset_dwords) * 4;
+                    if !spans.into_iter().flatten().any(|span| at >= span.0 && at + 12 <= span.1) {
+                        e.untold = true;
+                        continue;
+                    }
+                    // SAFETY: a descriptor slot of a bound heap, in title memory.
+                    let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    let Some((ranges, unordered)) = crate::descriptor::view_ranges(words) else {
+                        e.untold |= !crate::descriptor::view_of_nothing(words);
+                        continue;
+                    };
+                    let texture = crate::descriptor::view_of_texture(words);
+                    for (a, b) in ranges {
+                        let r = (a, b, texture);
+                        if unordered || uav { e.write(r) } else { e.read(r) }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The entry just made is a dispatch of `p`. If it is the first of this segment to read the depth target the segment
+    /// has cleared, it is marked, and the stream says so before it.
+    fn reads_depth(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::overlap_guard::Mark;
+        let Some((last, before)) = self.current.touched.split_last_mut() else { return };
+        let mut depth = None;
+        for e in before.iter() {
+            match e.mark {
+                Mark::ReadsDepth | Mark::ReadsSpare => return,
+                Mark::Clear => depth = e.writes.iter().find(|w| last.reads.contains(w)).copied().or(depth),
+                _ => {}
+            }
+        }
+        let Some(depth) = depth.filter(|d| !last.writes.contains(d)) else { return };
+        let spare = self.spare_slots(p, depth);
+        let stream = &mut self.current.stream;
+        let mark = match &spare {
+            Some((heap, view, slots)) => {
+                stream.overlap_reads_spare(*heap, *view, slots);
+                Mark::ReadsSpare
+            }
+            None => {
+                stream.overlap_needs_depth();
+                Mark::ReadsDepth
+            }
+        };
+        if let Some(e) = self.current.touched.last_mut() {
+            e.mark = mark;
+        }
+    }
+
+    /// The view heap, the view of the depth target in memory `depth` and the slots a dispatch of `p` reads, that view's
+    /// first. `None`: it may read others, or not that target once.
+    fn spare_slots(
+        &self,
+        p: &crate::pipeline::metal::MetalPipeline,
+        depth: crate::overlap_guard::Range,
+    ) -> Option<(crate::metal::Handle, crate::metal::Handle, Vec<u64>)> {
+        let [shader] = &p.stages[..] else { return None };
+        let translated = shader.0.translated()?;
+        let host = &translated.host;
+        // (A root view is read through a pair of the heap's own.)
+        if host.memory || host.heap || host.heap_writes || host.user_data.iter().any(|u| u.root == RootType::Descriptor) {
+            return None;
+        }
+        let (start, end, step, twin) = self.heap_spans[0]?;
+        let mut slots = Vec::new();
+        let mut found = None;
+        for u in translated.used.iter().filter(|u| u.root == RootType::Table) {
+            let Some(&Root::Table(handle)) = self.roots[1].get(usize::from(u.slot)) else { continue };
+            let at = handle + u64::from(u.table_offset_dwords) * 4;
+            if at < start || at + 12 > end {
+                continue; // a sampler
+            }
+            let slot = (at - start) / step.max(1);
+            // SAFETY: a descriptor slot of the bound heap, in title memory.
+            let words = unsafe { (at as *const [u32; 3]).read_unaligned() };
+            let is_depth = crate::descriptor::view_of_texture(words)
+                && crate::descriptor::view_ranges(words).is_some_and(|(r, _)| r[0] == (depth.0, depth.1));
+            if is_depth {
+                if found.is_some() {
+                    return None;
+                }
+                let resource = match &*crate::descriptor::view(at)? {
+                    crate::descriptor::View::Shader(r, _) => *r as This,
+                    _ => return None,
+                };
+                let t = crate::metal::texture::texture(resource)?;
+                found = Some((t.view_named(twin.peek(slot as usize)?.0.view)?, slot));
+            } else if !slots.contains(&slot) {
+                slots.push(slot);
+            }
+        }
+        let (view, slot) = found?;
+        slots.insert(0, slot);
+        (slots.len() <= 16).then(|| (twin.handle(), view, slots))
+    }
+
     /// The title memory the dispatch about to be recorded with compute pipeline `p` may read, into
     /// `self.reach_reads`, and may write, into `self.reach_writes`: its root views (taken as written) and the
     /// views its tables' descriptors name (an unordered access view as written). `false`: it cannot be told
@@ -4049,6 +4247,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
             if (!full_clear || inexact) && format::shader_writable(view_format) && t.usage & 2 != 0 {
                 let rects: &[super::Rect] = if full_clear { &whole } else { rects };
                 r.flush_clears_for(record.resource);
+                r.touches("a clear", &[], &[record.resource]);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
                     crate::metal::texture::kind::TWO_ARRAY
                 } else if t.kind == crate::metal::texture::kind::THREE {
@@ -4098,6 +4297,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
             // drawn, so the texels outside them stay. Before, the whole target was cleared.
             if !full_clear {
                 r.flush_clears_for(record.resource);
+                r.touches("a clear", &[], &[record.resource]);
                 // The words as the target's format takes them, whatever `WINMAC_METAL_INT_CLEARS` says:
                 // a float written into an integer target is undefined.
                 let kind = int_type_off(view_format);
@@ -4214,9 +4414,16 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         // synchronize via the bridge fence when switching to/from compute or render
         // encoders, so consecutive buffer copies coalesce into one blit encoder.
         r.current.stream.copy((from.handle, from.offset), (to.handle, to.offset), bytes);
+        if crate::mac_switches::metal_rt_lane() && crate::metal::rt::reads_answer(src, bytes) {
+            r.current.stream.needs_aside();
+        }
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);
         r.current.gpu_writes.push((dst as usize, bytes as usize));
+        if let Some(e) = r.touches("a copy", &[], &[]) {
+            e.read((src, src + bytes, false));
+            e.write((dst, dst + bytes, false));
+        }
     });
 }
 
@@ -4318,7 +4525,14 @@ impl Recording {
             }
             self.initialize_probe_rays(p);
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
+            if let Some(e) = self.touches("an indirect dispatch", &[], &[]) {
+                e.read((records_va, records_va + len, false));
+                self.touches_shader(p, 0, true);
+            }
             self.current.stream.indirect(what, at, stride, max, counted, widest);
+            if p.traces {
+                self.current.stream.needs_aside();
+            }
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
             if p.barrier_after {
@@ -4630,6 +4844,7 @@ impl Recording {
     ) -> bool {
         self.flush_clears_for(src.resource);
         self.flush_clears_for(dst.resource);
+        self.touches("a copy", &[src.resource], &[dst.resource]);
         // mac (`WINMAC_METAL_SMALL_ATOMICS`): a texture kept as R32Uint is copied to and from texels of the title's size
         // through its twin of the title's format. Two kept wide for one format are copied as they are.
         if !crate::metal::wide_small::on() {
@@ -4960,6 +5175,7 @@ impl Recording {
         }
         self.flush_clears_for(src);
         self.flush_clears_for(dst);
+        self.touches("a copy", &[src], &[dst]);
         self.end_pass();
         let s = &mut self.current.stream;
         s.barrier();
@@ -4985,6 +5201,7 @@ impl Recording {
         };
         self.flush_clears_for(src);
         self.flush_clears_for(dst);
+        self.touches("a copy", &[src], &[dst]);
         self.end_pass();
         emit_blit_before(&mut self.current.stream);
         let mut all = true;
@@ -5145,6 +5362,13 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         _ => (None, None),
     };
     with_state(this, |r| {
+        if let Some((res, _)) = tex_target {
+            r.touches("a clear", &[], &[res]);
+        } else if let Some((at, len, _)) = buf_target
+            && let Some(e) = r.touches("a clear", &[], &[])
+        {
+            e.write((at, at + len, false));
+        }
         if let Some((at, len, desc)) = buf_target {
             let (offset, size) = desc.as_ref().map_or((0, len), |d| crate::descriptor::metal::buffer_range(d, true, len));
             if size == 0 {

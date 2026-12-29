@@ -409,6 +409,12 @@ static void m4q_forget_timeouts(void)
 static void m4q_restart_main(int abandon) API_AVAILABLE(macos(26.0))
 {
     mtl4_bootstrap_fence((id<MTL4CommandQueue>)mtl4_queue, mtl4_fence);
+    mtl4_relay_make();
+    mtl4_lane_make();
+    mtl4_head_make();
+    // Without one the builds are encoded with the rest (`mtl4_need_queue_bar` below orders what came before).
+    mtl4_aside_fence = [device newFence];
+    mtl4_aside_armed = 0; mtl4_aside_due = 0;
     mtl4_rfence_armed = 0;
     mtl4_last_was_render = 0;
     mtl4_last_on_m3 = 0;     // the next Metal 3 work waits for the new queue

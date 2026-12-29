@@ -4068,6 +4068,14 @@ impl MetalTexture {
         true
     }
 
+    /// The texture or the view of it with `resource_id`.
+    pub(crate) fn view_named(&self, resource_id: u64) -> Option<Handle> {
+        if resource_id == self.resource_id {
+            return Some(self.handle);
+        }
+        self.views.read().unwrap_or_else(|e| e.into_inner()).values().find(|v| v.resource_id == resource_id).map(|v| v.handle)
+    }
+
     /// Lazily creates a compute-writable twin (colour textures for the depth
     /// and optional stencil planes) so compute UAV writes of 16-bit/32-bit
     /// depth and 8-bit stencil can be converted cleanly into this depth texture.
@@ -4199,6 +4207,13 @@ impl MetalTexture {
 
     pub(crate) fn twin_newer(&self) -> Option<&AtomicU8> {
         self.twin.get().and_then(Option::as_ref).map(|t| &t.newer)
+    }
+
+    /// The title memory of all of it, as `crate::resource::byte_range` tells it for the title's resource
+    /// (`crate::overlap_guard` compares the two).
+    pub(crate) fn title_range(&self) -> (u64, u64) {
+        let texels = [self.width, self.height, self.depth_or_layers, self.samples].iter().map(|&n| u64::from(n.max(1))).product::<u64>();
+        (self.memory as u64, self.memory as u64 + texels * 32 + (1 << 16))
     }
 
     /// Records compute conversions between this depth/stencil texture and its

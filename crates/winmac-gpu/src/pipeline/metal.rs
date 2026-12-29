@@ -90,6 +90,8 @@ pub(crate) struct MetalPipeline {
     /// Emit a compute memory barrier immediately after dispatching this pipeline
     /// (`WINMAC_METAL_BARRIER_AFTER_PIPES=<hash,...>`, default off).
     pub(crate) barrier_after: bool,
+    /// One of its programs traces with ray queries.
+    pub(crate) traces: bool,
     /// Its programs may write title memory or unordered access views.
     pub(crate) writes: bool,
     /// `WINMAC_HAIR_BLUR`: how much of what it draws counts ([`crate::metal::hair_blur::share`]).
@@ -720,6 +722,7 @@ impl MetalPipeline {
         }
         let host: Vec<(&winmac_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
+        let traces = host.iter().any(|h| h.0.uses_ray_queries());
         let layout = layout(&host, compute.is_some(), true);
         // Only a ready pipeline needs plans, made when the
         // stages are final.
@@ -775,6 +778,7 @@ impl MetalPipeline {
                     variant_src: None,
                     variants: Default::default(),
                     barrier_after,
+                    traces,
                     writes: true,
                     hair_share: None,
                     overlay_src: Default::default(),
@@ -974,6 +978,7 @@ impl MetalPipeline {
             }),
             variants: Default::default(),
             barrier_after: false,
+            traces,
             writes,
             hair_share,
             overlay_src: std::sync::Mutex::new(overlay_src),

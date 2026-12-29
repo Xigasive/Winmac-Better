@@ -207,6 +207,8 @@ pub mod live;
 pub mod advisor;
 pub mod stall;
 pub mod overlay;
+#[cfg(any(windows, target_os = "macos"))]
+mod overlap_guard;
 
 /// mac, diagnostics (`WINMAC_METAL_HITCH_STACKS`): has `dump` called while
 /// a frame is overdue on the native Metal backend (`metal::watch_hitches`).
