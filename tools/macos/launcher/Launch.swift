@@ -649,7 +649,10 @@ struct Settings {
         result.removeValue(forKey: wineRuntime.id)
         if !profile.isEmpty { result["WINMAC_TITLE_PROFILE"] = profile }
         if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
-        if keepLog || trackSessionFps { result["WINMAC_METAL_HITCH_MS"] = "100" }
+        if keepLog || trackSessionFps {
+            result["WINMAC_METAL_HITCH_MS"] = "100"
+            if keepLog { result["WINMAC_METAL_HITCH_WAITS"] = "1" }
+        }
         if modsEnabled {
             result["WINMAC_MODS"] = "1"
             if !modsDir.isEmpty {

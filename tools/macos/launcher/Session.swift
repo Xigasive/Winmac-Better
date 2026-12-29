@@ -419,9 +419,60 @@ final class Session: ObservableObject {
             exit(EXIT_FAILURE)
         }
         settings = profile.restore(defaults.data(forKey: profile.key))
+        var migrated = false
         // Heal stale WINMAC_PREBUILT=0 saved by earlier presets when a ready-built engine is installed.
         if EngineInfo.installed(root: root) != nil && settings.extra["WINMAC_PREBUILT"] == "0" {
             settings.extra.removeValue(forKey: "WINMAC_PREBUILT")
+            migrated = true
+        }
+        // One-time migration for stale v0.1/v0.2 preset switches proven to hurt M1-M4 / 16 GB smoothness:
+        // - WINMAC_METALFX_FG_MAX_GPU_MS=48 paused 85% of FG frames and caused pause/resume reset storms.
+        // - WINMAC_METAL_ASYNC_REAP=1 worsened slow frames on 16 GB Macs.
+        // - WINMAC_METALFX_FG_OWN=0 / FG_ALONE=0 forced slower Apple MetalFX FG instead of fast Metal 4 compute FG.
+        // - WINMAC_MAPDATA_BUDGET=120 pushed 3x CPU map loading per frame during driving.
+        // - WINMAC_METAL_F16_RNE=1 slowed shaders (upstream speed baseline uses 0).
+        // - Dead switches removed from WinMac have zero code effect.
+        let migrationKey = "winmacBetterSettingsMigration"
+        let currentMigration = 1
+        if defaults.integer(forKey: migrationKey) < currentMigration {
+            let ramGB = Int(ProcessInfo.processInfo.physicalMemory >> 30)
+            if settings.values["WINMAC_METALFX_FG_MAX_GPU_MS"] == "48" {
+                settings.values.removeValue(forKey: "WINMAC_METALFX_FG_MAX_GPU_MS")
+                migrated = true
+            }
+            if settings.extra["WINMAC_METALFX_FG_MAX_GPU_MS"] == "48" {
+                settings.extra.removeValue(forKey: "WINMAC_METALFX_FG_MAX_GPU_MS")
+                migrated = true
+            }
+            if ramGB <= 16 && settings.extra["WINMAC_METAL_ASYNC_REAP"] == "1" {
+                settings.extra["WINMAC_METAL_ASYNC_REAP"] = "0"
+                migrated = true
+            }
+            if settings.extra["WINMAC_METALFX_FG_OWN"] == "0" {
+                settings.extra.removeValue(forKey: "WINMAC_METALFX_FG_OWN")
+                migrated = true
+            }
+            if settings.extra["WINMAC_METALFX_FG_ALONE"] == "0" {
+                settings.extra.removeValue(forKey: "WINMAC_METALFX_FG_ALONE")
+                migrated = true
+            }
+            if settings.extra["WINMAC_MAPDATA_BUDGET"] == "120" {
+                settings.extra.removeValue(forKey: "WINMAC_MAPDATA_BUDGET")
+                migrated = true
+            }
+            if settings.extra["WINMAC_METAL_F16_RNE"] == "1" {
+                settings.extra.removeValue(forKey: "WINMAC_METAL_F16_RNE")
+                migrated = true
+            }
+            for deadKey in ["WINMAC_AUDIO_ECORES", "WINMAC_DSTORAGE_WORKERS_BOOST", "WINMAC_MALLOC_FLUSH_S", "WINMAC_THREAD_PRIORITY_CAP"] {
+                if settings.extra.removeValue(forKey: deadKey) != nil {
+                    migrated = true
+                }
+            }
+            defaults.set(currentMigration, forKey: migrationKey)
+        }
+        if migrated, let data = try? JSONEncoder().encode(settings) {
+            defaults.set(data, forKey: profile.key)
         }
         // Bring the Wine prefixes' saves and controls into the saves folder before the Controls page reads them.
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }

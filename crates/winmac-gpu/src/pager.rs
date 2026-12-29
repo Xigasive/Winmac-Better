@@ -501,23 +501,7 @@ fn lower_budget() {
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    let mut asked = ASKED.load(Relaxed) & !0xFFFF;
-    let mut auto_16gb = false;
-    #[cfg(windows)]
-    if asked == 0 && std::env::var("WINMAC_STREAM_BUDGET").as_deref() != Ok("0") {
-        // On 16 GB Macs, cap the title's 4 GB console stream pool at 3200 MB so stale far-away
-        // city chunks recycle ~777 MB earlier without causing budget refusals during fast driving.
-        const AUTO_16GB_BUDGET: u64 = 3200 << 20;
-        const SIXTEEN_GB_CEIL: u64 = 17 << 30;
-        if own > AUTO_16GB_BUDGET
-            && crate::metal::metal()
-                .and_then(|m| m.host_memory())
-                .is_some_and(|(total, ..)| total > 0 && total <= SIXTEEN_GB_CEIL)
-        {
-            asked = AUTO_16GB_BUDGET;
-            auto_16gb = true;
-        }
-    }
+    let asked = ASKED.load(Relaxed) & !0xFFFF;
     if asked == 0 {
         record_base_budgets(t, own);
         return;
@@ -540,14 +524,13 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    BUDGET_FROM.store(if auto_16gb { BUDGET_ELASTIC } else { BUDGET_ASKED }, Relaxed);
+    BUDGET_FROM.store(BUDGET_ASKED, Relaxed);
     record_base_budgets(t, asked);
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category \
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB (WINMAC_STREAM_BUDGET), its category \
          budgets in the same ratio",
         own >> 20,
         asked >> 20,
-        if auto_16gb { "16 GB Mac auto-cap" } else { "WINMAC_STREAM_BUDGET" }
     );
 }
 
