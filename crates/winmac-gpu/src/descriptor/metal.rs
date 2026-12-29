@@ -226,8 +226,8 @@ fn buffer_cache_on() -> bool {
     })
 }
 
-/// Kept buffer entries per generation a thread holds before rotating (`curr` + `prev` = 16,384).
-const BUFFER_CACHE_CAP: usize = 8192;
+/// Kept buffer entries per generation a thread holds before rotating (`curr` + `prev` = 32,768).
+const BUFFER_CACHE_CAP: usize = 16384;
 
 /// Inline buffer records carry the aligned address in their low bits.
 #[derive(Default)]

@@ -862,9 +862,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     M4_END_CE4(); \
     M4_END_R4(); \
     os_unfair_lock_lock(&residency_lock); \
-    drain_pending_residency(); \
+    int _mid_deferred_removes = drain_pending_residency_adds_only(); \
     if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; } \
     os_unfair_lock_unlock(&residency_lock); \
+    if (_mid_deferred_removes) res_kick(); \
     [cb4 endCommandBuffer]; \
     cb_open = 0; \
     int _mid_slot = slot; \

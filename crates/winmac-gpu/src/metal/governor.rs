@@ -166,8 +166,8 @@ pub(crate) fn scanned(empty: bool) {
     NO_COLD_TEXTURES.store(empty, Relaxed);
 }
 
-/// Periodic fallback sweep cadence when the previous scan yielded little or nothing (~2.5 s at 24 fps).
-const LOW_YIELD_SWEEP_EVERY: u64 = 60;
+/// Periodic fallback sweep cadence when the previous scan yielded little or nothing (~5 s at 24 fps).
+const LOW_YIELD_SWEEP_EVERY: u64 = 120;
 
 fn needs_pass(frame: u64, over: bool, asked: bool, low_yield: bool) -> bool {
     frame.is_multiple_of(EVICT_EVERY) && (asked || (over && (!low_yield || frame.is_multiple_of(LOW_YIELD_SWEEP_EVERY))))
@@ -177,13 +177,14 @@ fn needs_pass(frame: u64, over: bool, asked: bool, low_yield: bool) -> bool {
 static ASKED_PASS: AtomicBool = AtomicBool::new(false);
 
 /// Automatic Unified-Memory budget ceiling for 16 GB Macs (`recommendedMaxWorkingSetSize`
-/// ~11.8 GiB) when the user did not explicitly set `WINMAC_METAL_GOVERNOR_GB`. Leaves
-/// headroom for macOS + Wine/CPU pages so texture/RT eviction, cold-wrap unwiring, and
-/// elastic stream-budget trimming fire before macOS memory compression/swap begins.
+/// ~11.8 GiB) when the user did not explicitly set `WINMAC_METAL_GOVERNOR_GB`.
+/// Sized above the title's normal city working set (~8.0-8.6 GiB) so driving never triggers
+/// continuous over-target eviction/mip-reload thrashing, while still capping Metal ~2.2 GiB
+/// earlier than macOS's 11.1 GiB default to leave room for macOS + Wine/CPU pages.
 /// Measured on Apple M4 Air 16 GB (Apple family 9).
 const UNIFIED_16GB_WORKING_SET_MIN: u64 = 9 << 30;
 const UNIFIED_16GB_WORKING_SET_MAX: u64 = 13 << 30;
-const UNIFIED_16GB_AUTO_BUDGET: u64 = 8 << 30; // target = 7.50 GiB (budget less 1/16)
+const UNIFIED_16GB_AUTO_BUDGET: u64 = 9_728 << 20; // 9.50 GiB -> target = 8.91 GiB (budget less 1/16)
 
 fn effective_asked(system: u64, asked: u64) -> u64 {
     if asked != 0 {
@@ -220,7 +221,7 @@ pub(crate) fn over() -> u64 {
 
 /// Minimum texture growth since the last look before asking for an early
 /// eviction pass when the previous scan yielded little or no memory.
-const GROW_REASK_BYTES: u64 = 48 << 20;
+const GROW_REASK_BYTES: u64 = 96 << 20;
 
 fn should_ask_pass(f: Figures, grown: u64, empty: bool) -> bool {
     f.over(grown) > 0 && (!empty || grown >= GROW_REASK_BYTES)
@@ -532,10 +533,10 @@ mod tests {
 
     #[test]
     fn unified_16gb_auto_budget_caps_only_16gb_without_override() {
-        // 16 GB Mac (~11.84 GiB working set) gets 8.0 GiB auto cap -> 7.50 GiB target.
+        // 16 GB Mac (~11.84 GiB working set) gets 9.50 GiB auto cap -> 8.91 GiB target.
         let eff = effective_asked(12_124 * MIB, 0);
-        assert_eq!(eff, 8 * GIB);
-        assert_eq!(Figures::new(12_124 * MIB, 0, eff).target(), 7_680 * MIB);
+        assert_eq!(eff, 9_728 * MIB);
+        assert_eq!(Figures::new(12_124 * MIB, 0, eff).target(), 9_120 * MIB);
         // Explicit user override always wins.
         assert_eq!(effective_asked(12_124 * MIB, 10 * GIB), 10 * GIB);
         // 24 GB Mac (17.8 GiB working set) is untouched.

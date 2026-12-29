@@ -97,21 +97,23 @@ static int al_done(ALState *s, const ALFrame *f)
 {
     if (s->nr && f->nr <= s->nr) return 0;
     const double before = s->to, pace = f->from - s->from, lead = f->from - f->origin;
-    // Allow down to ~4 fps (`pace < 0.25`, `lead < 0.6`) so GPU-heavy scenes keep learning stably.
-    // On an isolated hitch (`0.25 <= pace < 2.0`) on consecutive frames, skip the outlier sample
-    // instead of wiping the entire learned window (which previously let the CPU run 4-5 frames
-    // ahead of the GPU and stall `MTL4_CMD_RING` with 70-149 ms submit waits + >300 ms input lag).
-    const int consec = s->nr && f->nr == s->nr + 1;
+    // Allow down to ~4 fps (`pace < 0.25`, `lead < 1.2`) so GPU-heavy scenes keep learning stably.
+    // On an isolated hitch (`0.25 <= pace < 2.0`) or a brief skipped-frame gap (`1 < gap <= 8`),
+    // skip the outlier sample instead of wiping the entire learned window (which previously
+    // dropped anti-lag to 0 held, letting the CPU race >400 ms ahead of the GPU and stall
+    // `MTL4_CMD_RING` with 80-179 ms submit waits + >600 ms input lag).
+    const unsigned gap = s->nr ? f->nr - s->nr : 0;
+    const int consec = gap == 1;
     const int next = consec && pace > 0.0 && pace < 0.25;
     s->nr = f->nr;
     s->from = f->from;
     s->to = f->to;
     if (!next) {
-        if (consec && pace >= 0.25 && pace < 2.0) return 0;
+        if (gap >= 1 && gap <= 8 && pace > 0.0 && pace < 2.0) return 0;
         s->needs = s->works = s->paces = 0;
         return 0;
     }
-    if (f->lost || !f->parts || !(f->origin > 0.0 && lead > 0.0 && lead < 0.6)) return 0;
+    if (f->lost || !f->parts || !(f->origin > 0.0 && lead > 0.0 && lead < 1.2)) return 0;
     s->pace[s->paces++ % AL_PACES] = pace;
     const double room = al_room(f, before) + fmax(0.0, f->slack - 0.0002);
     s->did = al_work(f, before);
@@ -133,7 +135,7 @@ static int al_done(ALState *s, const ALFrame *f)
     if (s->idle) return 1;
     const double p = al_pace(s);
     s->reserve += AL_GAIN * (fmin(s->cost, 0.15 * p) - AL_SHARE * p);
-    s->reserve = fmax(-0.2 * p, fmin(s->reserve, fmax(0.0, al_sorted(s->alone, AL_PACES, AL_PACES * 3 / 4) - al_needs(s)) + 0.004));
+    s->reserve = fmax(-0.1 * p, fmin(s->reserve, fmax(0.0, al_sorted(s->alone, AL_PACES, AL_PACES * 3 / 4) - al_needs(s)) + 0.004));
     return 1;
 }
 

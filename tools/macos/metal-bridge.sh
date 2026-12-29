@@ -620,7 +620,13 @@ static void *res_worker(void *arg)
     pthread_setname_np("winmac-residency");
     for (;;) {
         dispatch_semaphore_wait(res_sem, DISPATCH_TIME_FOREVER);
-        usleep(2000);
+        // Coalesce remove-only batches longer (12 ms) so streaming/eviction bursts collapse
+        // into one background commit instead of contending on `residency_lock` every 2 ms.
+        int has_adds = 0;
+        os_unfair_lock_lock(&pend_lock);
+        has_adds = (pend_add && pend_add.count > 0);
+        os_unfair_lock_unlock(&pend_lock);
+        usleep(has_adds ? 2000 : 12000);
         atomic_store(&res_pending, 0);
         @autoreleasepool {
             os_unfair_lock_lock(&residency_lock);
