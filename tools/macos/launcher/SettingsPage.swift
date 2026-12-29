@@ -321,6 +321,83 @@ struct SettingsPage: View {
                 }
 
                 presetCard(
+                    title: "RT Lite Lossless Boost (M3/M4)",
+                    subtitle: "RT Lite · RT queue · Early-Z · Superopt · Cool Air CPU · SSD fix",
+                    icon: "bolt.shield.fill",
+                    badge: fam == 9 ? "RT Real FPS" : nil,
+                    accent: warning
+                ) {
+                    var switches: [String: String?] = [
+                        "RAYS": "lite",
+                        "WINMAC_OUTPUT": ram <= 16 ? "1280x720" : "1920x1080",
+                        "WINMAC_UPSCALER_MODE": nil,
+                        "WINMAC_FIDELITYFX_METALFX": "temporal",
+                        "WINMAC_FSR4": "0",
+                        "WINMAC_METAL_RETINA": "0",
+                        "WINMAC_LOW_LATENCY": "balanced",
+                        "WINMAC_ANTI_LAG": "1",
+                        "WINMAC_INPUT_FRESH": "1",
+                        "WINMAC_NO_YIELD_TO_ZERO": "1",
+                        "WINMAC_STEER_RAMP": "0",
+                        // Dedicated RT build queue + RT lookup/refit + tile sizing + 2x2 wire resolve (zero visual loss)
+                        "WINMAC_METAL_RT_ASIDE": "1",
+                        "WINMAC_METAL_EVENT_RELAY": "1",
+                        "WINMAC_METAL_RT_LANE": "1",
+                        "WINMAC_METAL_FRAME_OVERLAP": ram >= 24 ? "1" : "0",
+                        "WINMAC_METAL_RT_TOP_REFIT": "120",
+                        "WINMAC_METAL_RT_TOP_REFIT_NEW": "64",
+                        "WINMAC_METAL_RT_STREAM_OPT": "1",
+                        "WINMAC_METAL_RT_TOP_ONCE": "1",
+                        "WINMAC_METAL_TILE_KINDS": "1",
+                        "WINMAC_WIRE_OVERLAY_STEADY_2X2": "1",
+                        "WINMAC_METAL_FAST_RGB9E5": "1",
+                        "WINMAC_MTL4_EARLY_COMMIT": "2",
+                        // Lossless shader optimizations (Early-Z, loop/read fusion, M3/M4 light & bit opts, SUPEROPT)
+                        "WINMAC_OWN_LIGHTS": "2",
+                        "WINMAC_SHADER_BITS": "1",
+                        "WINMAC_CUBE_DIRECT": "1",
+                        "WINMAC_TYPED_ONE": "1",
+                        "WINMAC_SLOT_NULLS": "1",
+                        "WINMAC_NO_LOOP_DISCARD": "1",
+                        "WINMAC_COUNTED_LOOPS": "1",
+                        "WINMAC_JOIN_READS": "2",
+                        "WINMAC_MEET_TOGETHER": "1",
+                        "WINMAC_SHADER_CLEAN_PASSES": "479",
+                        // Lower CPU heat on fanless Air + eliminate external SSD read-ahead pauses
+                        "WINMAC_FENCE_SLEEP": "1",
+                        "WINMAC_VIEW_QUICK": "1",
+                        "WINMAC_MAP_FOLD": "1",
+                        "WINMAC_READ_AHEAD_OFF": "movies.rpf",
+                    ]
+                    if hasMacOS26 {
+                        switches["WINMAC_METALFX_FG"] = "1"
+                        switches["WINMAC_METALFX_FG_PROJECT"] = "1"
+                        switches["WINMAC_METALFX_FG_SETTLE"] = "1"
+                        switches["WINMAC_METALFX_FG_ALONE"] = "1"
+                    }
+                    if ram <= 16 {
+                        switches["WINMAC_SET"] = "16gb"
+                        switches["WINMAC_PREBUILT"] = "0"
+                        switches["WINMAC_FILE_CACHE_LEAN"] = "1"
+                        switches["WINMAC_MIMALLOC_FAST_PURGE"] = "1"
+                        switches["WINMAC_METAL_GOVERNOR"] = "1"
+                        switches["WINMAC_METAL_ASYNC_REAP"] = "0"
+                        switches["WINMAC_METAL_TEX_MIP_DROP"] = "1"
+                        switches["WINMAC_DIRECT_TEXTURES"] = "0"
+                        switches["WINMAC_METAL_BUF_HEAP_MB"] = "64"
+                        switches["WINMAC_METAL_RELEASE_BATCH"] = "1"
+                        switches["WINMAC_IDLE_TEXTURE_MEMORY"] = "60"
+                        switches["WINMAC_DSTORAGE_STORE"] = "bcpack"
+                        switches["WINMAC_DSTORAGE_MEMCACHE_MB"] = "128"
+                        switches["WINMAC_DSTORAGE_MEMCACHE_ZLIB"] = "0"
+                    }
+                    if Settings.arm64Supported && s.arm64Installed && s.arm64CrossArch {
+                        switches[wineRuntime.id] = "arm64-crossarch"
+                    }
+                    applyTune("RT Lite Lossless Boost (M3/M4)", switches, enableLog: true)
+                }
+
+                presetCard(
                     title: fam >= 9 ? "1080p Ray Traced (M3–M5)" : "720p Compute Rays (M1–M2)",
                     subtitle: fam >= 9 ? "1080p Balanced · Metal hardware ray tracing" : "M1/M2 uses compute rays (no hardware RT cores)",
                     icon: "sun.max.fill",
